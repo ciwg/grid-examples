@@ -44,6 +44,7 @@ type awarenessSocketRequest struct {
 	DisplayName   string `json:"display_name"`
 	Color         string `json:"color"`
 	Embodiment    string `json:"embodiment"`
+	ReplicaCID    string `json:"replica_cid"`
 }
 
 type awarenessSocketState struct {
@@ -270,7 +271,7 @@ func (server *Server) readAwarenessSocket(socket *websocketConn, documentID stri
 			}
 			continue
 		}
-		if err := server.app.UpdateAwareness(documentID, payload.ParticipantID, payload.Cursor, payload.Head, payload.Typing, payload.DisplayName, payload.Color, payload.Embodiment); err != nil {
+		if err := server.app.UpdateAwareness(documentID, payload.ParticipantID, payload.Cursor, payload.Head, payload.Typing, payload.DisplayName, payload.Color, payload.Embodiment, payload.ReplicaCID); err != nil {
 			if writeErr := socket.WriteJSON(map[string]any{
 				"type":    "error",
 				"message": err.Error(),

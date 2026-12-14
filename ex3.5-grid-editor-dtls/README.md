@@ -259,6 +259,21 @@ go run ./cmd/grid-relay --listen 127.0.0.1:7025 --dtls-peer '<Alice invitation>'
   --data-root .grid-editor-dtls/bob
 ```
 
+An invitation pins the advertised node certificate and fingerprint; it proves
+continuity with that key during the DTLS handshake, not the human identity of
+the sender. Compare its fingerprint through a trusted out-of-band channel
+before using an invitation received from an untrusted source. Keep each
+node's `--data-root` across ordinary restarts: it holds the node identity,
+accepted envelopes, snapshots, and unresolved direct-DTLS delivery ledger.
+Deleting or replacing it creates a new node identity and discards its local
+recovery evidence. Source: `DI-pirov`.
+
+Back up each node's data root as a consistent, node-local snapshot (stop that
+node first, or use storage with an equivalent consistency guarantee). Do not
+copy a data root to another node: it would duplicate the node identity and
+certificate. The direct-DTLS ledger, identity, envelopes, and snapshots are
+all part of the same recovery unit. Source: `DI-pirov`.
+
 For an in-person handoff, render the copied invitation as a terminal QR code:
 
 ```bash
@@ -274,6 +289,53 @@ the printed invitation by text, email, or QR code and starts with
 `--dtls-peer`. The invitation and DTLS session are direct between their nodes:
 Tailscale supplies reachability, not discovery, storage, or a collaboration
 relay. Source: `DI-pirov`.
+
+For a reproducible automated deployment proof without a second laptop, run:
+
+```bash
+make dtls-docker-proof
+```
+
+It starts two temporary nodes in separate internal Docker network namespaces,
+then proves an envelope accepted by node B reaches node A through direct
+DTLS/UDP. This is an isolated private-network simulation, not evidence that a
+physical second host, NAT traversal, or Tailscale has been exercised.
+
+With two reachable Tailscale hosts, set `DTLS_REMOTE_SSH` to Bob's SSH host
+alias and run the complete physical-host acceptance suite from Alice's
+checkout:
+
+```bash
+DTLS_REMOTE_SSH=cdint make dtls-two-host-acceptance-proof
+```
+
+That target runs the three focused proofs (`dtls-two-host-browser-proof`,
+`dtls-two-host-neovim-browser-proof`, and `dtls-two-host-recovery-proof`).
+They build isolated nodes and isolated browser profiles on both hosts, retain
+PNG, DOM, event, node-state, and delivery-ledger artifacts under `/tmp`, and
+tear down only their own temporary processes. The browser proof checks two
+headed Chrome sessions in both directions; the Neovim proof drives the actual
+plugin headlessly and checks the remote headed Chrome session in both
+directions; the recovery proof drops direct-DTLS datagrams, stops and restarts
+Bob's node, then checks retry, deduplication, persisted-replica convergence,
+and a new browser session. They require reachable SSH, Tailscale UDP reachability,
+Go, Chrome, Node dependencies for the sidecar, and a working desktop browser
+environment on each host. They do not prove arbitrary NAT traversal, public
+Internet reachability, identity authority, or a human usability review. Source:
+`DI-pirov`.
+
+The browser toolbar exposes the local Automerge replica identifier, the latest
+peer-observed replica identifier, and a convergence pill. The pill is red
+while a live peer reports a different applied replica or while direct-DTLS
+delivery is blocked; it returns to green only after the peer reports the same
+replica. A missing peer report says `convergence awaiting peer` rather than
+claiming that the document has converged. Source: `DI-pirov`.
+
+The peer-observed-replica field is part of the current `live-awareness`
+profile. Its addition changed that profile's pCID, so collaborating nodes must
+run compatible Ex3.5 builds for the visible convergence claim to be available.
+An older node may still be reachable, but it is not evidence for a green
+convergence state. Source: `DI-pirov`.
 
 Then pick an embodiment:
 
@@ -323,8 +385,9 @@ a copied link. Direct node-to-node live traffic then uses DTLS/UDP on port 7026.
 go run ./cmd/grid-relay --listen 0.0.0.0:7025 --dtls-listen :7026
 ```
 
-The node prints its DTLS fingerprint at startup. A future invite helper will
-encode that fingerprint and certificate into the shareable invitation value.
+The node prints a shareable invitation containing its DTLS endpoint,
+certificate, and fingerprint at startup. Treat that value as the
+certificate-pinning material described above, not as a person-identity proof.
 
 Then open the browser with:
 
@@ -629,7 +692,7 @@ Current remote-peer rendering in Neovim:
 If you want the manual path, load the repo-local plugin yourself:
 
 ```vim
-:set runtimepath+=/home/jj/lab/cswg/grid-examples/ex3-grid-editor-websocket/nvim
+:set runtimepath+=/home/jj/lab/cswg/grid-examples/ex3.5-grid-editor-dtls/nvim
 :runtime plugin/grid_editor.vim
 :GridEditorOpen demo
 ```

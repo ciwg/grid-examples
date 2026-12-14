@@ -12,4 +12,5 @@ type Message struct {
 	Typing        bool   `cbor:"typing"`
 	Lamport       uint64 `cbor:"lamport"`
 	Embodiment    string `cbor:"embodiment,omitempty"`
+	ReplicaCID    string `cbor:"replica_cid,omitempty"`
 }

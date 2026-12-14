@@ -21,12 +21,16 @@ func TestApplyPrefersNewerState(t *testing.T) {
 		Head:          9,
 		Typing:        true,
 		Lamport:       2,
+		ReplicaCID:    "bafkreipeerobserved",
 	}, "cid-2", time.Unix(10, 0))
 	if !applied {
 		t.Fatalf("expected awareness update to apply")
 	}
 	if next["alice-browser"].Cursor != 9 {
 		t.Fatalf("unexpected cursor %d", next["alice-browser"].Cursor)
+	}
+	if next["alice-browser"].ReplicaCID != "bafkreipeerobserved" {
+		t.Fatalf("replica cid = %q", next["alice-browser"].ReplicaCID)
 	}
 }
 

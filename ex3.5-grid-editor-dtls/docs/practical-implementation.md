@@ -1,9 +1,8 @@
 # Practical implementation notes
 
-This is a practical guide for getting `grid-editor` working in a more
-server-shaped environment where grid agents serve only a thin browser shell,
-bootstrap the grid kernel bits, and then move the browser live session over
-WebRTC DataChannels.
+This is a practical guide to the implemented Ex3.5 product: a thin browser
+shell, a local node, WebRTC DataChannels for browser-to-node carriage, and
+direct DTLS/UDP for node-to-node envelope delivery.
 
 ## Keep the browser shell thin
 
@@ -17,10 +16,10 @@ WebRTC DataChannels.
 
 ## Treat browser WebRTC as transport, not protocol meaning
 
-- The current repo uses HTTP polling and loopback mutation endpoints for local
-  relay clients.
-- The browser uses WebRTC DataChannels. Their reliable channel is DTLS-backed;
-  browser JavaScript does not expose raw DTLS/UDP.
+- HTTP carries browser bootstrap, WebRTC offer/answer exchange, and the
+  compatibility polling fallback. It is not the normal live editor carriage.
+- The browser normally uses reliable WebRTC DataChannels. They are
+  DTLS-backed; browser JavaScript does not expose raw DTLS/UDP.
 - Do not let WebRTC messages become the new undocumented protocol.
 - Keep the same protocol split:
   - `live-document`
@@ -60,8 +59,8 @@ Current repo pieces already line up well:
   - pCID-selected meaning
   - separate live typing, awareness, metadata, and publish flows
 
-The main thing changing in tomorrow's experiment is transport shape, not the
-high-level contract boundaries.
+The transport split is implemented. It does not change the high-level
+contract boundaries.
 
 ## Keep durable and ephemeral flows separate
 
@@ -89,27 +88,23 @@ available.
   view that keeps editor and preview visible together. Keep that behavior in
   mind when remapping the shell onto a server-served bootstrap.
 
-## Practical suggestion for tomorrow
-
-If the goal is to get something working quickly:
-
-1. keep the relay-side protocol model
-2. add a thin authenticated WebRTC offer/DataChannel adapter
-3. reuse the current document / awareness / metadata / publish boundaries
-4. delay bigger server-only redesigns until after the first proof run
-
-That remains the right shape after the July 2026 upstream guide refresh as
-well: `POC20` semantic-model work and `POC21` DevOps/bootstrap work are now
-tracked separately, and app-facing auth/API guidance remains provisional.
-Source: `DI-talih`.
-
-That will give you a shorter path to a working demo without losing the
-PromiseGrid structure that is already paying off here.
-
-Current ex3 status:
+## Current Ex3.5 product status
 
 - browser live `sync` and `awareness` prefer WebRTC DataChannels (DTLS-backed)
 - Neovim retains WebSocket compatibility carriage
+- independent nodes deliver signed envelopes directly over fingerprint-pinned
+  DTLS/UDP and persist retry state per peer envelope
+- the browser shows local and peer-observed replicas and turns red when they
+  differ or delivery is blocked
 - metadata and publish remain on the existing HTTP endpoints
-- loopback-only mutation rules still apply until a separate authenticated
-  remote-client design is locked
+- the optional remote-client bootstrap remains repo-local and provisional;
+  it is not a general person-identity or delegation system
+
+Both collaborating nodes must run a compatible Ex3.5 `live-awareness`
+profile. The peer-observed-replica field changed that profile's pCID, so an
+older build cannot supply the convergence evidence required by the current UI.
+Upgrade both nodes before treating the convergence indicator as meaningful.
+
+Run the three physical-host acceptance commands in `docs/testing.md` to prove
+the actual browser, Neovim, restart/loss, duplicate-datagram, and refresh paths.
+Source: `DI-pirov`.

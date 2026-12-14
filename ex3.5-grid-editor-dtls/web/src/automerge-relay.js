@@ -217,11 +217,31 @@ export class AutomergeRelayClient {
     });
     await live.ready;
     this.connected = true;
-    await ready;
+    const receivedSyncReady = await Promise.race([
+      ready.then(() => true),
+      new Promise((resolve) => window.setTimeout(() => resolve(false), 1500)),
+    ]);
+    if (!receivedSyncReady) {
+      // Intent: An open browser DataChannel is usable even if a delayed node
+      // misses its advisory sync-ready control frame. Continue startup and let
+      // signed local-feed reconciliation recover direct-DTLS peer envelopes.
+      // Source: DI-pirov.
+      this.initialSyncReady = true;
+      this.flushQueuedUpdate();
+    }
     this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
   }
 
   async poll() {
+    await this.fetchSyncFeed(this.offset);
+    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+  }
+
+  async reconcile() {
+    // Intent: A browser DataChannel is the primary local embodiment path, but
+    // a direct-DTLS node can ingest a peer envelope after that channel's last
+    // push. Replay the node's signed local feed from the browser cursor so a
+    // missed push cannot leave a visible editor permanently stale. Source: DI-pirov.
     await this.fetchSyncFeed(this.offset);
     this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
   }

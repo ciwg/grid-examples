@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -46,6 +47,16 @@ type RelayState struct {
 	ReplicaBase64   string                `json:"replica_base64,omitempty"`
 	SnapshotOffset  uint64                `json:"snapshot_offset,omitempty"`
 	SnapshotPresent bool                  `json:"snapshot_present"`
+	PeerDelivery    []PeerDeliveryStatus  `json:"peer_delivery"`
+}
+
+// PeerDeliveryStatus reports implementation-local direct-DTLS retry health.
+// It is diagnostic evidence, not a protocol-visible promise. Source: DI-pirov.
+type PeerDeliveryStatus struct {
+	PeerFingerprint string `json:"peer_fingerprint"`
+	Pending         int    `json:"pending"`
+	Failed          int    `json:"failed"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 type SyncFeed struct {
@@ -268,7 +279,7 @@ func (app *App) UpdateSyncSnapshot(documentID string, textBase64 string, replica
 	return nil
 }
 
-func (app *App) UpdateAwareness(documentID string, participantID string, cursor int, head int, typing bool, displayName string, color string, embodiment string) error {
+func (app *App) UpdateAwareness(documentID string, participantID string, cursor int, head int, typing bool, displayName string, color string, embodiment string, replicaCID string) error {
 	if err := validateDocumentID(documentID); err != nil {
 		return err
 	}
@@ -305,6 +316,7 @@ func (app *App) UpdateAwareness(documentID string, participantID string, cursor 
 		Typing:        typing,
 		Lamport:       app.maxLamport,
 		Embodiment:    embodiment,
+		ReplicaCID:    replicaCID,
 	}
 	envelopeBytes, err := app.makeSignedEnvelope(app.awarenessPCID, message)
 	if err != nil {
@@ -539,7 +551,37 @@ func (app *App) State(documentID string) RelayState {
 		ReplicaBase64:   snapshot.ReplicaBase64,
 		SnapshotOffset:  snapshot.Offset,
 		SnapshotPresent: snapshot.ReplicaBase64 != "",
+		PeerDelivery:    app.peerDeliveryStatus(),
 	}
+}
+
+func (app *App) peerDeliveryStatus() []PeerDeliveryStatus {
+	ledgerDirectory := filepath.Join(app.dataRoot, "dtls", "peers")
+	directoryEntries, err := os.ReadDir(ledgerDirectory)
+	if err != nil {
+		return nil
+	}
+	statuses := make([]PeerDeliveryStatus, 0, len(directoryEntries))
+	for _, directoryEntry := range directoryEntries {
+		if directoryEntry.IsDir() || !strings.HasSuffix(directoryEntry.Name(), ".json") {
+			continue
+		}
+		ledger, err := openDTLSDeliveryLedger(filepath.Join(ledgerDirectory, directoryEntry.Name()))
+		if err != nil {
+			continue
+		}
+		summary := ledger.summary()
+		statuses = append(statuses, PeerDeliveryStatus{
+			PeerFingerprint: strings.TrimSuffix(directoryEntry.Name(), ".json"),
+			Pending:         summary.Pending,
+			Failed:          summary.Failed,
+			LastError:       summary.LastError,
+		})
+	}
+	slices.SortFunc(statuses, func(left, right PeerDeliveryStatus) int {
+		return strings.Compare(left.PeerFingerprint, right.PeerFingerprint)
+	})
+	return statuses
 }
 
 func (app *App) Published(documentID string) []publish.Record {
@@ -636,9 +678,20 @@ func (app *App) awarenessLocked(documentID string) []awareness.PeerState {
 }
 
 func (app *App) PeerMessagesSince(offset uint64, limit int) ([]string, uint64) {
+	entries, next := app.PeerEntriesSince(offset, limit)
+	messages := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		messages = append(messages, entry.RawBase64)
+	}
+	return messages, next
+}
+
+// PeerEntriesSince returns the persisted, peer-eligible envelopes together
+// with the raw-log offset where the next scan must resume.
+func (app *App) PeerEntriesSince(offset uint64, limit int) ([]store.Entry, uint64) {
 	entries := app.log.EntriesSince(offset)
 	maxEntries := clampFeedLimit(limit)
-	messages := make([]string, 0, maxEntries)
+	messages := make([]store.Entry, 0, maxEntries)
 	next := app.log.NextOffset()
 	for _, entry := range entries {
 		// Intent: Keep the peer relay feed limited to live document and awareness
@@ -652,7 +705,7 @@ func (app *App) PeerMessagesSince(offset uint64, limit int) ([]string, uint64) {
 			next = entry.Offset
 			break
 		}
-		messages = append(messages, entry.RawBase64)
+		messages = append(messages, entry)
 	}
 	if len(messages) == 0 {
 		return messages, app.log.NextOffset()

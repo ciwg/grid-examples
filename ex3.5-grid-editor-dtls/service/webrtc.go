@@ -253,7 +253,7 @@ func (session *webRTCSession) handleMessage(channel *webrtc.DataChannel, raw []b
 			session.writeError(channel, fmt.Errorf("capability audience %q does not match participant %q", session.participantID, payload.ParticipantID))
 			return
 		}
-		if err := session.server.app.UpdateAwareness(session.documentID, payload.ParticipantID, payload.Cursor, payload.Head, payload.Typing, payload.DisplayName, payload.Color, payload.Embodiment); err != nil {
+		if err := session.server.app.UpdateAwareness(session.documentID, payload.ParticipantID, payload.Cursor, payload.Head, payload.Typing, payload.DisplayName, payload.Color, payload.Embodiment, payload.ReplicaCID); err != nil {
 			session.writeError(channel, err)
 		}
 	}

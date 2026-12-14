@@ -27,6 +27,8 @@ const statusEl = document.getElementById("status");
 const autosaveEl = document.getElementById("autosave-indicator");
 const revisionEl = document.getElementById("revision");
 const contentCIDEl = document.getElementById("content-cid");
+const peerReplicaEl = document.getElementById("peer-replica");
+const convergenceEl = document.getElementById("convergence");
 const peerListEl = document.getElementById("peer-list");
 const peerBadgesEl = document.getElementById("peer-badges");
 const peerCountEl = document.getElementById("peer-count");
@@ -141,6 +143,7 @@ const state = {
   traceEntries: [],
   tracePollTimer: null,
   snapshotBackfillPending: false,
+  peerDelivery: [],
 };
 
 participantEl.textContent = state.participantID;
@@ -267,7 +270,7 @@ async function bootDocument(documentID) {
       relay.applyLocalUpdate(update);
       awareness.setTyping(true);
       scheduleTypingStop(awareness);
-      contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+      updateReplicaEvidence();
       registry.touchEdited(documentID);
       renderDocumentMeta(registry.get(documentID));
       renderPreview();
@@ -286,14 +289,14 @@ async function bootDocument(documentID) {
   const relayState = await loadRelayState(basePath);
   relay.primeFromRelayState(relayState);
   editor.setText(relay.getText());
-  contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+  updateReplicaEvidence();
 
   relay.on("document", (text) => {
     editor.setText(text);
-    contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+    updateReplicaEvidence();
     updateDerivedTitle(text);
     renderPreview();
-    maybeBackfillSnapshot(relayState);
+    maybeBackfillSnapshot(relayState, true);
   });
   relay.on("status", (status) => {
     renderStatus(status);
@@ -310,12 +313,26 @@ async function bootDocument(documentID) {
   awareness.on("change", () => {
     const states = awareness.getStates();
     renderPeers(states);
+    updateReplicaEvidence();
     noteRecentParticipants(states);
     const peers = Array.from(states.keys()).filter((id) => id !== state.participantID);
     relay.observePeers(peers.map((participantID) => ({ participant_id: participantID })));
   });
 
   await relay.connect();
+  // Intent: Start direct-node document reconciliation as soon as the browser's
+  // primary DataChannel is ready. Metadata, trace, and catalog refreshes must
+  // not delay recovery of a peer envelope that arrived at this local node.
+  // Source: DI-pirov.
+  state.tracePollTimer = window.setInterval(() => {
+    refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
+    loadRelayState(basePath).then(async (latestRelayState) => {
+      applyRelayState(latestRelayState);
+      if ((latestRelayState.next_offset || 0) > state.relay.offset) {
+        await state.relay.reconcile();
+      }
+    }).catch((error) => showToast(`relay state refresh failed: ${error.message}`));
+  }, 350);
   // Intent: Let the shared document establish its durable relay connection
   // before opening the optional awareness channel. This keeps a brand-new
   // document editable even if presence is delayed. Source: DI-gafit.
@@ -329,7 +346,7 @@ async function bootDocument(documentID) {
     // perfectly on first load. Source: DI-sulor
     await relay.recoverFromRelayHistory(relayState);
     editor.setText(relay.getText());
-    contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+    updateReplicaEvidence();
   }
   renderTransportSummary();
   renderPeers(awareness.getStates());
@@ -343,9 +360,6 @@ async function bootDocument(documentID) {
   await searchMetadataCatalog(false);
   renderPreview();
   renderReview();
-  state.tracePollTimer = window.setInterval(() => {
-    refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
-  }, 350);
 }
 
 async function applySeedIfNeeded(documentID, relayState) {
@@ -360,8 +374,8 @@ async function applySeedIfNeeded(documentID, relayState) {
   registry.touchEdited(documentID);
 }
 
-function maybeBackfillSnapshot(relayState) {
-  if (relayState.snapshot_present || state.relay.getText() === "") {
+function maybeBackfillSnapshot(relayState, forceCurrentReplica = false) {
+  if ((!forceCurrentReplica && relayState.snapshot_present) || state.relay.getText() === "") {
     return;
   }
   if (state.snapshotBackfillPending) {
@@ -369,10 +383,10 @@ function maybeBackfillSnapshot(relayState) {
   }
   state.snapshotBackfillPending = true;
   // Intent: Publish a relay snapshot once a late-joining browser has real
-  // document content, even if that content arrives after the initial websocket
-  // ready signal, so fresh/private browser sessions can bootstrap from the
-  // shared text instead of depending on fragile local workflow state.
-  // Source: DI-ribaf
+  // document content, and replace an older local snapshot after a remote
+  // direct-DTLS envelope updates the browser replica. This keeps restart
+  // recovery aligned with the visible converged document rather than retaining
+  // a stale first-edit snapshot. Source: DI-ribaf; DI-pirov.
   state.relay.publishSnapshot()
     .then(() => {
       relayState.snapshot_present = true;
@@ -384,7 +398,11 @@ function maybeBackfillSnapshot(relayState) {
 }
 
 async function loadRelayState(basePath) {
-  const response = await fetch(`${basePath}/state`);
+  // Intent: Direct-DTLS envelopes can advance this local node after the
+  // browser's first state read. State is live recovery evidence, so a cached
+  // initial response must never hide a peer update from reconciliation.
+  // Source: DI-pirov.
+  const response = await fetch(`${basePath}/state`, { cache: "no-store" });
   if (!response.ok) {
     throw new Error(`state GET failed: ${response.status}`);
   }
@@ -393,6 +411,49 @@ async function loadRelayState(basePath) {
 
 function applyRelayState(payload) {
   revisionEl.textContent = `messages: ${payload.message_count || 0}`;
+  state.peerDelivery = Array.isArray(payload.peer_delivery) ? payload.peer_delivery : [];
+  renderPeerDeliveryHealth();
+}
+
+// Intent: Show both the local Automerge replica and the latest signed
+// replica observation from a live peer. A mismatch is deliberately red so a
+// user never mistakes DTLS reachability for document convergence. Source: DI-pirov.
+function updateReplicaEvidence() {
+  const localReplicaCID = state.relay?.getReplicaCID() || "";
+  contentCIDEl.textContent = `local replica: ${localReplicaCID || "-"}`;
+  state.awareness?.setReplicaCID(localReplicaCID);
+  const diverged = renderReplicaConvergence(localReplicaCID);
+  if (!diverged && statusEl.textContent === "not converged") {
+    // Intent: Clear the temporary red convergence warning only after the peer
+    // has reported the same applied replica; leaving it behind would falsely
+    // tell users that a recovered direct-DTLS document still diverges. Source: DI-pirov.
+    setStatus("ready", "ready");
+    autosaveEl.textContent = "auto-save synced";
+  }
+  return diverged;
+}
+
+function renderReplicaConvergence(localReplicaCID = state.relay?.getReplicaCID() || "") {
+  const peers = Array.from(state.awareness?.getStates()?.entries() || [])
+    .filter(([participantID]) => participantID !== state.participantID)
+    .map(([, peer]) => peer)
+    .filter((peer) => peer.replicaCID);
+  if (peers.length === 0) {
+    peerReplicaEl.textContent = "peer observed replica: awaiting";
+    convergenceEl.textContent = "convergence awaiting peer";
+    convergenceEl.className = "status-pill status-connecting status-slot";
+    return false;
+  }
+  const observed = peers[0].replicaCID;
+  peerReplicaEl.textContent = `peer observed replica: ${observed}`;
+  if (localReplicaCID && peers.every((peer) => peer.replicaCID === localReplicaCID)) {
+    convergenceEl.textContent = `converged with ${peers.length} peer${peers.length === 1 ? "" : "s"}`;
+    convergenceEl.className = "status-pill status-ready status-slot";
+    return false;
+  }
+  convergenceEl.textContent = "not converged";
+  convergenceEl.className = "status-pill status-error status-slot";
+  return true;
 }
 
 async function refreshTrace(documentID) {
@@ -517,6 +578,9 @@ function emitPeerNotifications(peers) {
 }
 
 function renderStatus(status) {
+  if (renderPeerDeliveryHealth()) {
+    return;
+  }
   if (status.phase === "disconnected") {
     showToast("relay disconnected; retrying");
   }
@@ -544,6 +608,24 @@ function renderStatus(status) {
     setStatus("error", status.message || "sync error");
     autosaveEl.textContent = "auto-save error";
   }
+}
+
+function renderPeerDeliveryHealth() {
+  if (renderReplicaConvergence()) {
+    setStatus("error", "not converged");
+    autosaveEl.textContent = "peer replica differs";
+    return true;
+  }
+  const blocked = state.peerDelivery.filter((peer) => Number(peer.failed || 0) > 0);
+  if (blocked.length === 0) {
+    return false;
+  }
+  const pending = blocked.reduce((total, peer) => total + Number(peer.pending || 0), 0);
+  // Intent: Never present a direct-DTLS session as ready while its durable
+  // peer queue still has failed envelopes awaiting retry. Source: DI-pirov.
+  setStatus("error", `direct DTLS retry: ${pending} pending`);
+  autosaveEl.textContent = "peer delivery pending";
+  return true;
 }
 
 function setStatus(phase, text) {

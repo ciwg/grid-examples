@@ -130,33 +130,39 @@ func TestHeadlessBrowserEditorsConvergeThroughDirectDTLS(t *testing.T) {
 
 	const documentID = "real-browser-direct-dtls"
 	const textFromA = "# Browser A\n\nThis edit crossed direct DTLS."
-	serverA := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: textFromA})
+	serverA := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: textFromA, participantID: "browser-alice", displayName: "Browser Alice", color: "#1d6fd6"})
 	defer serverA.Close()
-	if dom := runHeadlessBrowser(t, chromePath, serverA.URL, documentID); !strings.Contains(dom, "This edit crossed direct DTLS.") {
-		t.Fatalf("browser a did not render its CodeMirror edit\n%s", dom)
-	}
+	snapshotA := runHeadlessBrowserSnapshot(t, chromePath, serverA.URL, documentID)
+	assertBrowserSnapshot(t, snapshotA, textFromA, "Browser Alice", "#1d6fd6")
 	waitForPersistedBrowserText(t, appA, documentID, textFromA)
 	waitForBrowserSyncMessageCount(t, appB, documentID, 1)
 
-	serverB := newBrowserProbeServer(t, appB)
+	serverB := newBrowserProbeServer(t, appB, browserProbeOptions{participantID: "browser-bob", displayName: "Browser Bob", color: "#d66f1d"})
 	defer serverB.Close()
-	if dom := runHeadlessBrowser(t, chromePath, serverB.URL, documentID); !strings.Contains(dom, "This edit crossed direct DTLS.") {
-		t.Fatalf("browser b did not render node a's direct-DTLS edit\n%s", dom)
+	snapshotB := runHeadlessBrowserSnapshot(t, chromePath, serverB.URL, documentID)
+	assertBrowserSnapshot(t, snapshotB, textFromA, "Browser Bob", "#d66f1d")
+	if !strings.Contains(snapshotB.PeerBadgesHTML, "Browser Alice") || !strings.Contains(snapshotB.PeerBadgesHTML, "#1d6fd6") {
+		t.Fatalf("browser b did not render Browser Alice's blue presence\n%s", snapshotB.HTML)
 	}
 
 	const textFromB = "# Browser B\n\nThis edit returned through direct DTLS."
-	serverBEdit := newBrowserProbeServer(t, appB, browserProbeOptions{editorText: textFromB})
+	serverBEdit := newBrowserProbeServer(t, appB, browserProbeOptions{editorText: textFromB, participantID: "browser-bob", displayName: "Browser Bob", color: "#d66f1d"})
 	defer serverBEdit.Close()
-	if dom := runHeadlessBrowser(t, chromePath, serverBEdit.URL, documentID); !strings.Contains(dom, "This edit returned through direct DTLS.") {
-		t.Fatalf("browser b did not render its CodeMirror edit\n%s", dom)
-	}
+	snapshotBEdit := runHeadlessBrowserSnapshot(t, chromePath, serverBEdit.URL, documentID)
+	assertBrowserSnapshot(t, snapshotBEdit, textFromB, "Browser Bob", "#d66f1d")
 	waitForPersistedBrowserText(t, appB, documentID, textFromB)
 	waitForBrowserSyncMessageCount(t, appA, documentID, 2)
 
-	serverAFinal := newBrowserProbeServer(t, appA)
+	serverAFinal := newBrowserProbeServer(t, appA, browserProbeOptions{participantID: "browser-alice", displayName: "Browser Alice", color: "#1d6fd6"})
 	defer serverAFinal.Close()
-	if dom := runHeadlessBrowser(t, chromePath, serverAFinal.URL, documentID); !strings.Contains(dom, "This edit returned through direct DTLS.") {
-		t.Fatalf("browser a did not render node b's direct-DTLS edit\n%s", dom)
+	snapshotAFinal := runHeadlessBrowserSnapshot(t, chromePath, serverAFinal.URL, documentID)
+	assertBrowserSnapshot(t, snapshotAFinal, textFromB, "Browser Alice", "#1d6fd6")
+	// Intent: A browser that applies a direct-DTLS peer edit must refresh its
+	// durable node snapshot, not merely render the new text until reload.
+	// Source: DI-pirov.
+	waitForPersistedBrowserText(t, appA, documentID, textFromB)
+	if !strings.Contains(snapshotAFinal.PeerBadgesHTML, "Browser Bob") || !strings.Contains(snapshotAFinal.PeerBadgesHTML, "#d66f1d") {
+		t.Fatalf("browser a did not render Browser Bob's orange presence\n%s", snapshotAFinal.HTML)
 	}
 }
 
@@ -194,7 +200,7 @@ func TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS(t *testing.T) {
 	if _, err := appA.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: endpointA, Peers: []service.DTLSPeerInvite{{Endpoint: endpointB, CertificateBase64: base64.StdEncoding.EncodeToString(identityB.DER), CertificateFingerprint: identityB.Fingerprint}}}); err != nil {
 		t.Fatalf("start node a dtls: %v", err)
 	}
-	serverA := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: "browser to neovim over direct dtls"})
+	serverA := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: "browser to neovim over direct dtls", participantID: "browser-alice", displayName: "Browser Alice", color: "#1d6fd6"})
 	defer serverA.Close()
 	serverB := httptest.NewUnstartedServer(service.NewServer(appB).Handler())
 	serverB.Listener = listenTCP4OrSkip(t)
@@ -218,9 +224,14 @@ func TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS(t *testing.T) {
 
 	const textFromNeovim = "neovim to browser over direct dtls"
 	sidecar.Send(t, map[string]any{"type": "set_text", "content": textFromNeovim})
+	sidecar.Send(t, map[string]any{"type": "get_state"})
+	sidecar.WaitForMessage(t, func(message map[string]any) bool {
+		return stringField(t, message, "type") == "state" && stringField(t, message, "content") == textFromNeovim
+	})
+	sidecar.WaitForType(t, "sync-posted")
 	waitForBrowserSyncMessageCount(t, appB, "real-browser-neovim-dtls", 2)
 	waitForBrowserSyncMessageCount(t, appA, "real-browser-neovim-dtls", 2)
-	serverAFinal := newBrowserProbeServer(t, appA)
+	serverAFinal := newBrowserProbeServer(t, appA, browserProbeOptions{participantID: "browser-alice", displayName: "Browser Alice", color: "#1d6fd6"})
 	defer serverAFinal.Close()
 	if dom := runHeadlessBrowser(t, chromePath, serverAFinal.URL, "real-browser-neovim-dtls"); !strings.Contains(dom, textFromNeovim) {
 		t.Fatalf("browser did not render Neovim's direct-DTLS edit\n%s", dom)
@@ -258,7 +269,7 @@ func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 
 	const documentID = "browser-dtls-recovery"
 	const beforeRestart = "browser edit persisted while receiver was unavailable"
-	serverAFirst := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: beforeRestart})
+	serverAFirst := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: beforeRestart, participantID: "browser-alice", displayName: "Browser Alice", color: "#1d6fd6"})
 	runHeadlessBrowser(t, chromePath, serverAFirst.URL, documentID)
 	serverAFirst.Close()
 	waitForPersistedBrowserText(t, appA, documentID, beforeRestart)
@@ -275,7 +286,7 @@ func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 	if lossProxy.DroppedPackets() == 0 {
 		t.Fatal("packet-loss proxy did not drop a direct-DTLS datagram")
 	}
-	serverBFirst := newBrowserProbeServer(t, appB)
+	serverBFirst := newBrowserProbeServer(t, appB, browserProbeOptions{participantID: "browser-bob", displayName: "Browser Bob", color: "#d66f1d"})
 	if dom := runHeadlessBrowser(t, chromePath, serverBFirst.URL, documentID); !strings.Contains(dom, beforeRestart) {
 		t.Fatalf("browser b did not render retry after receiver became available\n%s", dom)
 	}
@@ -283,7 +294,7 @@ func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 	cancelB()
 
 	const duringRestart = "browser edit persisted while receiver restarted"
-	serverASecond := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: duringRestart})
+	serverASecond := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: duringRestart, participantID: "browser-alice", displayName: "Browser Alice", color: "#1d6fd6"})
 	runHeadlessBrowser(t, chromePath, serverASecond.URL, documentID)
 	serverASecond.Close()
 	waitForPersistedBrowserText(t, appA, documentID, duringRestart)
@@ -298,7 +309,7 @@ func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 		t.Fatalf("restart node b dtls: %v", err)
 	}
 	waitForBrowserSyncMessageCount(t, appB, documentID, 2)
-	serverBFinal := newBrowserProbeServer(t, appB)
+	serverBFinal := newBrowserProbeServer(t, appB, browserProbeOptions{participantID: "browser-bob", displayName: "Browser Bob", color: "#d66f1d"})
 	defer serverBFinal.Close()
 	if dom := runHeadlessBrowser(t, chromePath, serverBFinal.URL, documentID); !strings.Contains(dom, duringRestart) {
 		t.Fatalf("browser b did not render retry after receiver restart\n%s", dom)
@@ -306,6 +317,19 @@ func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 }
 
 func runHeadlessBrowser(t *testing.T, chromePath, serverURL, documentID string) string {
+	t.Helper()
+	return runHeadlessBrowserSnapshot(t, chromePath, serverURL, documentID).HTML
+}
+
+type browserSnapshot struct {
+	HTML           string
+	EditorText     string
+	DisplayName    string
+	Color          string
+	PeerBadgesHTML string
+}
+
+func runHeadlessBrowserSnapshot(t *testing.T, chromePath, serverURL, documentID string) browserSnapshot {
 	t.Helper()
 	// Intent: Drive Chrome through DevTools rather than virtual time, because a
 	// WebRTC DataChannel needs real ICE/DTLS timers before the document editor
@@ -320,7 +344,7 @@ func runHeadlessBrowser(t *testing.T, chromePath, serverURL, documentID string) 
 	browserContext, cancelBrowser := chromedp.NewContext(allocatorContext)
 	testContext, cancelTest := context.WithTimeout(browserContext, 20*time.Second)
 
-	var dom string
+	var snapshot browserSnapshot
 	runErr := chromedp.Run(testContext,
 		chromedp.Navigate(serverURL+"/?doc="+documentID),
 		chromedp.WaitVisible("#editor .cm-content", chromedp.ByQuery),
@@ -334,7 +358,21 @@ func runHeadlessBrowser(t *testing.T, chromePath, serverURL, documentID string) 
 		// Let the editor's probe submit its CodeMirror change through the
 		// established DataChannel before this browser context is released.
 		chromedp.Sleep(500*time.Millisecond),
-		chromedp.OuterHTML("html", &dom, chromedp.ByQuery),
+		chromedp.OuterHTML("html", &snapshot.HTML, chromedp.ByQuery),
+		chromedp.Evaluate(`(() => {
+			const editor = document.querySelector("#editor .cm-content");
+			const lines = editor ? [...editor.querySelectorAll(".cm-line")].map((line) => {
+				const copy = line.cloneNode(true);
+				copy.querySelectorAll(".grid-remote-cursor").forEach((node) => node.remove());
+				return copy.textContent || "";
+			}) : [];
+			return {
+				editorText: lines.join("\n"),
+				displayName: document.querySelector("#display-name")?.value || "",
+				color: document.querySelector("#color")?.value || "",
+				peerBadgesHTML: document.querySelector("#peer-badges")?.innerHTML || "",
+			};
+		})()`, &snapshot),
 	)
 	// Cancel waits for Chrome to exit before testing.T removes its isolated
 	// profile directory. A bare context cancellation is asynchronous here.
@@ -348,7 +386,17 @@ func runHeadlessBrowser(t *testing.T, chromePath, serverURL, documentID string) 
 	if closeErr != nil {
 		t.Fatalf("close Chrome direct-DTLS browser session: %v", closeErr)
 	}
-	return dom
+	return snapshot
+}
+
+func assertBrowserSnapshot(t *testing.T, snapshot browserSnapshot, wantText, wantName, wantColor string) {
+	t.Helper()
+	if snapshot.EditorText != wantText {
+		t.Fatalf("rendered editor text = %q, want %q\n%s", snapshot.EditorText, wantText, snapshot.HTML)
+	}
+	if snapshot.DisplayName != wantName || strings.ToLower(snapshot.Color) != wantColor {
+		t.Fatalf("rendered local identity = (%q, %q), want (%q, %q)\n%s", snapshot.DisplayName, snapshot.Color, wantName, wantColor, snapshot.HTML)
+	}
 }
 
 func waitForPersistedBrowserText(t *testing.T, app *service.App, documentID, want string) {
@@ -604,6 +652,9 @@ func TestHeadlessBrowserRecoversFromBlankSnapshotState(t *testing.T) {
 type browserProbeOptions struct {
 	poisonBlankSnapshotState bool
 	editorText               string
+	participantID            string
+	displayName              string
+	color                    string
 }
 
 func newBrowserProbeServer(t *testing.T, app *service.App, options ...browserProbeOptions) *httptest.Server {
@@ -614,13 +665,39 @@ func newBrowserProbeServer(t *testing.T, app *service.App, options ...browserPro
 	if err != nil {
 		t.Fatalf("read index html: %v", err)
 	}
-	probeOptions := browserProbeOptions{}
+	probeOptions := browserProbeOptions{
+		participantID: "browser-test",
+		displayName:   "Browser Test",
+		color:         "#1d6fd6",
+	}
 	if len(options) > 0 {
-		probeOptions = options[0]
+		provided := options[0]
+		probeOptions.poisonBlankSnapshotState = provided.poisonBlankSnapshotState
+		probeOptions.editorText = provided.editorText
+		if provided.participantID != "" {
+			probeOptions.participantID = provided.participantID
+		}
+		if provided.displayName != "" {
+			probeOptions.displayName = provided.displayName
+		}
+		if provided.color != "" {
+			probeOptions.color = provided.color
+		}
 	}
 	editorText, err := json.Marshal(probeOptions.editorText)
 	if err != nil {
 		t.Fatalf("marshal browser edit text: %v", err)
+	}
+	participantID, err := json.Marshal(probeOptions.participantID)
+	if err != nil {
+		t.Fatalf("marshal browser participant id: %v", err)
+	}
+	preferences, err := json.Marshal(map[string]string{
+		"displayName": probeOptions.displayName,
+		"color":       probeOptions.color,
+	})
+	if err != nil {
+		t.Fatalf("marshal browser preferences: %v", err)
 	}
 	probeHTML := bytes.Replace(indexHTML, []byte("</body>"), []byte(`<div id="startup-probe" hidden></div>
 <script>
@@ -628,6 +705,11 @@ func newBrowserProbeServer(t *testing.T, app *service.App, options ...browserPro
 // transport label so this headless proof does not treat UI timing as protocol
 // evidence. Source: DI-gofut; DI-raron
 const transportEvidence = { webrtc_offer_posted: false, recovery_sync_reads: 0 };
+// Intent: Give cross-node browser acceptance runs stable, human-readable
+// presence identities so cursor and color evidence identifies its source.
+// Source: DI-pirov.
+window.sessionStorage.setItem("grid-editor-participant-id", `+string(participantID)+`);
+window.localStorage.setItem("grid-editor-phase1-preferences", JSON.stringify(`+string(preferences)+`));
 const browserEditorProofText = `+string(editorText)+`;
 let browserEditorProofApplied = false;
 const nativeFetch = window.fetch.bind(window);

@@ -27361,6 +27361,7 @@ var RelayAwarenessClient = class {
     };
     this.selection = { anchor: 0, head: 0 };
     this.typing = false;
+    this.replicaCID = "";
     this.remoteStates = /* @__PURE__ */ new Map();
     this.listeners = /* @__PURE__ */ new Map();
     this.pollTimer = null;
@@ -27387,6 +27388,7 @@ var RelayAwarenessClient = class {
       user: { ...this.user },
       selection: { ...this.selection },
       typing: this.typing,
+      replicaCID: this.replicaCID,
       lastSeenAt: (/* @__PURE__ */ new Date()).toISOString()
     });
     return states;
@@ -27526,7 +27528,8 @@ var RelayAwarenessClient = class {
         },
         typing: Boolean(peer.typing),
         lastSeenAt: peer.last_seen_at || null,
-        embodiment: peer.embodiment || ""
+        embodiment: peer.embodiment || "",
+        replicaCID: peer.replica_cid || ""
       });
     }
     this.emit("change");
@@ -27541,7 +27544,8 @@ var RelayAwarenessClient = class {
         typing: this.typing,
         display_name: this.user.name,
         color: this.user.color,
-        embodiment: "browser"
+        embodiment: "browser",
+        replica_cid: this.replicaCID
       }));
       return;
     }
@@ -27561,7 +27565,8 @@ var RelayAwarenessClient = class {
         typing: this.typing,
         display_name: this.user.name,
         color: this.user.color,
-        embodiment: "browser"
+        embodiment: "browser",
+        replica_cid: this.replicaCID
       })
     });
     if (!response.ok) {
@@ -27599,6 +27604,14 @@ var RelayAwarenessClient = class {
     this.broadcast().catch((error) => this.emit("error", error));
     this.emit("change");
   }
+  setReplicaCID(replicaCID) {
+    if (this.replicaCID === replicaCID) {
+      return;
+    }
+    this.replicaCID = replicaCID;
+    this.broadcast().catch((error) => this.emit("error", error));
+    this.emit("change");
+  }
   handleSocketMessage(raw) {
     const payload = JSON.parse(raw);
     if (payload.type === "awareness-state") {
@@ -27615,7 +27628,8 @@ var RelayAwarenessClient = class {
           },
           typing: Boolean(peer.typing),
           lastSeenAt: peer.last_seen_at || null,
-          embodiment: peer.embodiment || ""
+          embodiment: peer.embodiment || "",
+          replicaCID: peer.replica_cid || ""
         });
       }
       this.emit("change");
@@ -31998,10 +32012,21 @@ var AutomergeRelayClient = class {
     });
     await live.ready;
     this.connected = true;
-    await ready;
+    const receivedSyncReady = await Promise.race([
+      ready.then(() => true),
+      new Promise((resolve) => window.setTimeout(() => resolve(false), 1500))
+    ]);
+    if (!receivedSyncReady) {
+      this.initialSyncReady = true;
+      this.flushQueuedUpdate();
+    }
     this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
   }
   async poll() {
+    await this.fetchSyncFeed(this.offset);
+    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+  }
+  async reconcile() {
     await this.fetchSyncFeed(this.offset);
     this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
   }
@@ -33194,6 +33219,8 @@ var statusEl = document.getElementById("status");
 var autosaveEl = document.getElementById("autosave-indicator");
 var revisionEl = document.getElementById("revision");
 var contentCIDEl = document.getElementById("content-cid");
+var peerReplicaEl = document.getElementById("peer-replica");
+var convergenceEl = document.getElementById("convergence");
 var peerListEl = document.getElementById("peer-list");
 var peerBadgesEl = document.getElementById("peer-badges");
 var peerCountEl = document.getElementById("peer-count");
@@ -33303,7 +33330,8 @@ var state = {
   metadata: normalizeMetadataRecord("demo", {}),
   traceEntries: [],
   tracePollTimer: null,
-  snapshotBackfillPending: false
+  snapshotBackfillPending: false,
+  peerDelivery: []
 };
 participantEl.textContent = state.participantID;
 docIDInput.value = state.documentID;
@@ -33413,7 +33441,7 @@ async function bootDocument(documentID) {
       relay.applyLocalUpdate(update);
       awareness.setTyping(true);
       scheduleTypingStop(awareness);
-      contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+      updateReplicaEvidence();
       registry.touchEdited(documentID);
       renderDocumentMeta(registry.get(documentID));
       renderPreview();
@@ -33431,13 +33459,13 @@ async function bootDocument(documentID) {
   const relayState = await loadRelayState(basePath);
   relay.primeFromRelayState(relayState);
   editor.setText(relay.getText());
-  contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+  updateReplicaEvidence();
   relay.on("document", (text) => {
     editor.setText(text);
-    contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+    updateReplicaEvidence();
     updateDerivedTitle(text);
     renderPreview();
-    maybeBackfillSnapshot(relayState);
+    maybeBackfillSnapshot(relayState, true);
   });
   relay.on("status", (status) => {
     renderStatus(status);
@@ -33454,18 +33482,28 @@ async function bootDocument(documentID) {
   awareness.on("change", () => {
     const states = awareness.getStates();
     renderPeers(states);
+    updateReplicaEvidence();
     noteRecentParticipants(states);
     const peers = Array.from(states.keys()).filter((id2) => id2 !== state.participantID);
     relay.observePeers(peers.map((participantID) => ({ participant_id: participantID })));
   });
   await relay.connect();
+  state.tracePollTimer = window.setInterval(() => {
+    refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
+    loadRelayState(basePath).then(async (latestRelayState) => {
+      applyRelayState(latestRelayState);
+      if ((latestRelayState.next_offset || 0) > state.relay.offset) {
+        await state.relay.reconcile();
+      }
+    }).catch((error) => showToast(`relay state refresh failed: ${error.message}`));
+  }, 350);
   awareness.connect().catch((error) => {
     showToast(`awareness unavailable: ${error.message}`);
   });
   if (shouldRecoverRelayHistory(relay.getText(), relayState)) {
     await relay.recoverFromRelayHistory(relayState);
     editor.setText(relay.getText());
-    contentCIDEl.textContent = `local replica: ${relay.getReplicaCID()}`;
+    updateReplicaEvidence();
   }
   renderTransportSummary();
   renderPeers(awareness.getStates());
@@ -33479,9 +33517,6 @@ async function bootDocument(documentID) {
   await searchMetadataCatalog(false);
   renderPreview();
   renderReview();
-  state.tracePollTimer = window.setInterval(() => {
-    refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
-  }, 350);
 }
 async function applySeedIfNeeded(documentID, relayState) {
   const seed = registry.seedContent(documentID);
@@ -33494,8 +33529,8 @@ async function applySeedIfNeeded(documentID, relayState) {
   registry.registerSeedContent(documentID, "");
   registry.touchEdited(documentID);
 }
-function maybeBackfillSnapshot(relayState) {
-  if (relayState.snapshot_present || state.relay.getText() === "") {
+function maybeBackfillSnapshot(relayState, forceCurrentReplica = false) {
+  if (!forceCurrentReplica && relayState.snapshot_present || state.relay.getText() === "") {
     return;
   }
   if (state.snapshotBackfillPending) {
@@ -33509,7 +33544,7 @@ function maybeBackfillSnapshot(relayState) {
   });
 }
 async function loadRelayState(basePath) {
-  const response = await fetch(`${basePath}/state`);
+  const response = await fetch(`${basePath}/state`, { cache: "no-store" });
   if (!response.ok) {
     throw new Error(`state GET failed: ${response.status}`);
   }
@@ -33517,6 +33552,38 @@ async function loadRelayState(basePath) {
 }
 function applyRelayState(payload) {
   revisionEl.textContent = `messages: ${payload.message_count || 0}`;
+  state.peerDelivery = Array.isArray(payload.peer_delivery) ? payload.peer_delivery : [];
+  renderPeerDeliveryHealth();
+}
+function updateReplicaEvidence() {
+  const localReplicaCID = state.relay?.getReplicaCID() || "";
+  contentCIDEl.textContent = `local replica: ${localReplicaCID || "-"}`;
+  state.awareness?.setReplicaCID(localReplicaCID);
+  const diverged = renderReplicaConvergence(localReplicaCID);
+  if (!diverged && statusEl.textContent === "not converged") {
+    setStatus("ready", "ready");
+    autosaveEl.textContent = "auto-save synced";
+  }
+  return diverged;
+}
+function renderReplicaConvergence(localReplicaCID = state.relay?.getReplicaCID() || "") {
+  const peers = Array.from(state.awareness?.getStates()?.entries() || []).filter(([participantID]) => participantID !== state.participantID).map(([, peer]) => peer).filter((peer) => peer.replicaCID);
+  if (peers.length === 0) {
+    peerReplicaEl.textContent = "peer observed replica: awaiting";
+    convergenceEl.textContent = "convergence awaiting peer";
+    convergenceEl.className = "status-pill status-connecting status-slot";
+    return false;
+  }
+  const observed = peers[0].replicaCID;
+  peerReplicaEl.textContent = `peer observed replica: ${observed}`;
+  if (localReplicaCID && peers.every((peer) => peer.replicaCID === localReplicaCID)) {
+    convergenceEl.textContent = `converged with ${peers.length} peer${peers.length === 1 ? "" : "s"}`;
+    convergenceEl.className = "status-pill status-ready status-slot";
+    return false;
+  }
+  convergenceEl.textContent = "not converged";
+  convergenceEl.className = "status-pill status-error status-slot";
+  return true;
 }
 async function refreshTrace(documentID) {
   const response = await fetch(`/api/local/documents/${encodeURIComponent(documentID)}/trace?limit=18`);
@@ -33621,6 +33688,9 @@ function emitPeerNotifications(peers) {
   state.visiblePeers = next;
 }
 function renderStatus(status) {
+  if (renderPeerDeliveryHealth()) {
+    return;
+  }
   if (status.phase === "disconnected") {
     showToast("relay disconnected; retrying");
   }
@@ -33648,6 +33718,21 @@ function renderStatus(status) {
     setStatus("error", status.message || "sync error");
     autosaveEl.textContent = "auto-save error";
   }
+}
+function renderPeerDeliveryHealth() {
+  if (renderReplicaConvergence()) {
+    setStatus("error", "not converged");
+    autosaveEl.textContent = "peer replica differs";
+    return true;
+  }
+  const blocked = state.peerDelivery.filter((peer) => Number(peer.failed || 0) > 0);
+  if (blocked.length === 0) {
+    return false;
+  }
+  const pending = blocked.reduce((total, peer) => total + Number(peer.pending || 0), 0);
+  setStatus("error", `direct DTLS retry: ${pending} pending`);
+  autosaveEl.textContent = "peer delivery pending";
+  return true;
 }
 function setStatus(phase, text) {
   statusEl.textContent = text;

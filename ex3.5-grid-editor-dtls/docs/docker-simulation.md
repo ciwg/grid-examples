@@ -1,7 +1,9 @@
 # Docker simulation
 
-This is the quickest way to simulate two separate relay machines for
-`grid-editor` without needing two laptops.
+This is the quickest way to simulate two separate HTTP-peer relay machines for
+`grid-editor` without needing two laptops. It is retained for the legacy
+browser/remote-capability demonstration; it is not the direct-DTLS product
+acceptance topology.
 
 This copied example uses `127.0.0.1:7025` and `127.0.0.1:7026` so its Docker
 simulation can run beside `ex2-grid-editor`. Source: `DI-vatub`.
@@ -58,9 +60,14 @@ Use the same document ID in both windows.
 - separate relay processes
 - separate relay identities
 - separate relay data roots
-- peer-to-peer relay polling
+- HTTP peer polling
 - published-port remote browser access
 - repo-local remote session bootstrap and mutation capabilities
+
+It does **not** exercise Ex3.5's direct DTLS/UDP inter-node delivery. Use
+`make dtls-docker-proof` for an isolated direct-DTLS namespace proof, or
+`DTLS_REMOTE_SSH=cdint make dtls-two-host-acceptance-proof` for the real
+Tailscale/private-network product path. Source: `DI-pirov`.
 
 ## What this does not simulate perfectly
 

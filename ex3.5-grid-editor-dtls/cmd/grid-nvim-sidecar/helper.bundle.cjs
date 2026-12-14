@@ -6351,7 +6351,7 @@ function applyLocalText(content) {
   });
   const change2 = getLastLocalChange(state.doc);
   if (change2) {
-    postChange(change2).catch((error) => send({ type: "error", message: error.stack || error.message }));
+    postChange(change2).then(() => new Promise((resolve) => setTimeout(resolve, 100))).then(() => postSnapshot()).catch((error) => send({ type: "error", message: error.stack || error.message }));
   }
 }
 function completeInitialOpen() {
@@ -6477,6 +6477,16 @@ async function postChange(changeBytes) {
     embodiment: state.embodiment
   });
 }
+async function postSnapshot() {
+  if (!state.documentId) {
+    return;
+  }
+  await postJSON(`${basePath()}/snapshot`, {
+    participant_id: state.participantId,
+    text_base64: bytesToBase64(new TextEncoder().encode(getText())),
+    replica_base64: bytesToBase64(save(state.doc))
+  });
+}
 async function getJSON(url) {
   return requestJSON("GET", url);
 }
@@ -6565,6 +6575,7 @@ async function receiveMany(records) {
     }
   }
   if (changed && state.openedSent) {
+    await postSnapshot();
     send({
       type: "changed",
       content: getText()
@@ -6726,6 +6737,7 @@ async function handleSyncSocketMessage(raw) {
   }
   if (payload.type === "sync-posted") {
     setRelayConnected(true);
+    send({ type: "sync-posted", record: payload.record || null });
     return;
   }
   if (payload.type === "error") {
@@ -6788,6 +6800,8 @@ function mutationHeaders(method, pathname) {
     capability = state.capabilities.sync || "";
   } else if (pathname.endsWith("/awareness")) {
     capability = state.capabilities.awareness || "";
+  } else if (pathname.endsWith("/snapshot")) {
+    capability = state.capabilities.sync || "";
   } else if (pathname.endsWith("/metadata")) {
     capability = state.capabilities.metadata || "";
   } else if (pathname.endsWith("/publish")) {

@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"net"
 )
 
@@ -28,6 +29,7 @@ func DTLSServe(ctx context.Context, listener net.Listener, handler DTLSMessageHa
 				return fmt.Errorf("accept dtls peer: %w", err)
 			}
 		}
+		log.Printf("grid dtls peer accepted connection from %s", connection.RemoteAddr())
 		go handleDTLSConnection(connection, handler)
 	}
 }
@@ -58,13 +60,16 @@ func handleDTLSConnection(connection net.Conn, handler DTLSMessageHandler) {
 	}()
 	payload, err := readDTLSFrame(connection)
 	if err != nil {
+		log.Printf("grid dtls peer receive frame: %v", err)
 		return
 	}
 	receipt, err := handler(payload)
 	if err != nil {
 		receipt = []byte("error: " + err.Error())
 	}
-	_ = writeDTLSFrame(connection, receipt)
+	if err := writeDTLSFrame(connection, receipt); err != nil {
+		log.Printf("grid dtls peer write receipt: %v", err)
+	}
 }
 
 func writeDTLSFrame(writer io.Writer, payload []byte) error {

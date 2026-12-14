@@ -1,8 +1,14 @@
-# Ex3 Features Guide
+# Ex3.5 Features Guide
 
-`ex3-grid-editor-websocket` is the websocket-backed Grid Editor example.
+`ex3.5-grid-editor-dtls` is the direct-DTLS-node Grid Editor example.
 This guide explains what features exist on the page, what they do, and how
 each feature is enabled in the current PromiseGrid-shaped design.
+
+The browser talks to its own local node through WebRTC DataChannels
+(DTLS-backed); browser JavaScript cannot open raw DTLS/UDP sockets. Independent
+nodes exchange signed envelopes through direct, certificate-pinned DTLS/UDP.
+The Neovim sidecar keeps its WebSocket-compatible local carriage. Source:
+`DI-pirov`.
 
 ## Feature Model
 
@@ -60,8 +66,8 @@ PromiseGrid enablement:
   mint short-lived remote capabilities
 - document title can be saved durably through the separate
   `document-metadata` protocol
-- browser startup now primes from the relay's current document snapshot before
-  websocket catch-up begins, so an old local demo seed cannot impersonate an
+- browser startup now primes from the local node's current document snapshot
+  before live catch-up begins, so an old local demo seed cannot impersonate an
   existing shared doc
 - once a browser catches up to an older pre-snapshot doc, it backfills a relay
   snapshot so later joiners can start from the current document state
@@ -115,10 +121,9 @@ Features:
 - architecture/data-flow strip:
   - Browser
   - signed grid message
-  - Relay
-  - peer feed
-  - Peer relay
+  - Local node
   - direct DTLS peer delivery
+  - Peer node
   - Other editor
 - live message trace
 - clickable message inspection via PromiseGrid Inspector
@@ -134,9 +139,10 @@ PromiseGrid enablement:
 - document and awareness traffic are observed after protocol ingest and shown
   back to the page through a trace endpoint
 - the browser transport badge verifies that the browser is using WebRTC
-  DataChannels (DTLS-backed)
-  transport to the relay while relay-to-relay propagation still goes through
-  the signed peer-message feed
+  DataChannels (DTLS-backed) to its own node; it does not claim raw browser
+  DTLS or direct browser-to-browser UDP
+- the node's durable signed-envelope feed is delivered to a peer node over
+  direct DTLS/UDP, with retry state persisted per envelope
 
 Current persistence shape:
 - live relay-observed traffic only
@@ -257,12 +263,17 @@ Features:
 - connection state
 - auto-save state
 - message count
-- local replica cid
+- local replica identifier
+- peer-observed replica identifier
+- explicit convergence state
 
 PromiseGrid enablement:
-- connection state reflects relay and websocket session status
-- message count reflects relay state endpoint data
-- local replica cid reflects the browser’s current Automerge replica snapshot
+- connection state reflects the local WebRTC embodiment session and direct
+  peer-delivery health
+- message count reflects the local node state endpoint
+- local and peer-observed replica identifiers report applied Automerge state
+- `not converged` remains red until a live peer reports the same replica;
+  missing peer evidence is shown as awaiting, never as ready
 
 Current persistence shape:
 - live runtime display only
@@ -375,16 +386,18 @@ Features:
 
 PromiseGrid enablement:
 - selected message data comes from relay-observed signed traffic
-- transport section proves the page is using relay websocket transport
+- transport section proves the page is using the configured local browser
+  carriage and that peer-visible envelopes remain node-owned
 
 Why it exists:
 - it turns the demo from “a collaborative editor that happens to work” into a
   visibly explainable grid example
 - it gives viewers a concrete answer to:
-  - what actually moved over the relay
+  - what actually moved through their local node
   - which protocol family the message belonged to
   - which participant authored it
-  - whether the browser is using WebRTC DataChannel transport to the relay
+  - whether the browser is using WebRTC DataChannel transport to its local
+    node
 
 What the inspector JSON means:
 
@@ -397,15 +410,16 @@ What the inspector JSON means:
 - `browser_transport.awareness`
   - the transport used for presence/cursor awareness
 - `browser_transport.relay_path`
-  - a boolean marker showing the browser is still going through the relay path
-    rather than using a direct browser-to-browser shortcut
+  - a legacy-named boolean marker showing the browser is still going through
+    its local node rather than using a direct browser-to-browser shortcut; it
+    does not identify WebSocket as the carriage
 - `selected_message`
-  - the currently clicked relay-observed PromiseGrid message
+  - the currently clicked local-node-observed PromiseGrid message
 
 Important `selected_message` fields:
 
 - `offset`
-  - the relay log offset where this message was observed
+  - the local node log offset where this message was observed
 - `envelope_cid`
   - the CID of the signed outer envelope
 - `protocol`
@@ -425,7 +439,7 @@ Important `selected_message` fields:
 - `lamport`
   - the Lamport clock value carried by the message
 - `received_at`
-  - when the local relay observed the message
+  - when the local node observed the message
 - `summary`
   - short human-readable explanation of what happened
 - `envelope_base64`
@@ -463,8 +477,8 @@ example:
 - relay-backed metadata
 - relay-backed publish/import
 - visible pCID selection
-- relay-observed message trace
-- browser and Neovim embodiments over the same relay contract
+- local-node-observed message trace
+- browser and Neovim embodiments over the same node contract
 
 These are still mostly embodiment-local demo/workflow helpers:
 
@@ -477,7 +491,7 @@ These are still mostly embodiment-local demo/workflow helpers:
 - activity feed aggregation
 - most preferences
 
-That split is intentional. `ex3` is demonstrating how a PromiseGrid-facing
+That split is intentional. `ex3.5` is demonstrating how a PromiseGrid-facing
 protocol core can coexist with a richer local UX shell without pretending that
 every convenience feature is already a hardened shared protocol.
 

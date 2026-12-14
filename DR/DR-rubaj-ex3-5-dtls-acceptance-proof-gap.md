@@ -70,3 +70,30 @@ Until all four are automated and passing, the branch must be described as
   acceptance proofs pass. The two-host/private-network harness is still
   present but unrun because no second reachable host has been supplied.
 - The DR remains `open`; this event does not authorize merge.
+
+### 2026-12-12 — Isolated two-node Docker deployment proof added
+
+- `scripts/test-two-host-dtls.sh docker` builds a temporary relay image,
+  starts nodes in separate Docker network namespaces with separate data roots,
+  and proves node B's locally accepted envelope appears at node A. The
+  internal Docker network has no HTTP relay-peer configuration; direct
+  DTLS/UDP is the only inter-node route.
+- The command passed on 2026-12-12 with output `two-node Docker-network direct
+  DTLS proof passed`.
+- This is reproducible automated private-network simulation evidence. It is
+  not evidence of a physical second host, public Internet NAT traversal, or a
+  Tailscale deployment. The SSH mode remains available for that proof, so the
+  DR stays `open` and does not authorize merge.
+
+### 2026-12-12 — Real Tailscale two-host proof passed
+
+- With `DTLS_REMOTE_SSH=cdint` and
+  `DTLS_REMOTE_ROOT=/home/jj/lab/cswg/grid-examples/ex3.5-grid-editor-dtls`,
+  `scripts/test-two-host-dtls.sh ssh` passed with output `two-host direct
+  DTLS ssh proof passed`.
+- The proof ran separate local and remote relay processes on distinct
+  Tailscale addresses. It posted a document envelope to the local node and
+  verified that the remote node persisted it after direct DTLS/UDP delivery.
+- All four acceptance categories now have automated passing evidence. This
+  records implementation evidence only; merge remains an explicit user
+  decision.

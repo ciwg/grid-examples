@@ -139,10 +139,10 @@ func TestAwarenessTracksParticipantsSeparately(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new app: %v", err)
 	}
-	if err := app.UpdateAwareness("demo", "browser-a", 4, 4, true, "Alice", "#ff0000", "browser"); err != nil {
+	if err := app.UpdateAwareness("demo", "browser-a", 4, 4, true, "Alice", "#ff0000", "browser", ""); err != nil {
 		t.Fatalf("update awareness a: %v", err)
 	}
-	if err := app.UpdateAwareness("demo", "browser-b", 9, 11, false, "Bob", "#00ff00", "browser"); err != nil {
+	if err := app.UpdateAwareness("demo", "browser-b", 9, 11, false, "Bob", "#00ff00", "browser", ""); err != nil {
 		t.Fatalf("update awareness b: %v", err)
 	}
 	peers := app.AwarenessState("demo")
@@ -269,6 +269,16 @@ func TestIngestRecordsMalformedInputOutsideAcceptedReplay(t *testing.T) {
 	messages, _ := app.PeerMessagesSince(0, 8)
 	if len(messages) != 0 {
 		t.Fatalf("rejected input entered peer feed: %d messages", len(messages))
+	}
+	// Intent: A rejected raw envelope is local evidence, never a durable queue
+	// head that can prevent a later valid edit from entering peer delivery.
+	// Source: DI-pirov.
+	if _, err := app.PostSync("demo", "browser-a", "", base64.StdEncoding.EncodeToString([]byte{1}), "browser", "", ""); err != nil {
+		t.Fatalf("post valid edit after malformed input: %v", err)
+	}
+	messages, _ = app.PeerMessagesSince(0, 8)
+	if len(messages) != 1 {
+		t.Fatalf("peer entries after malformed input = %d, want 1 valid entry", len(messages))
 	}
 	if _, err := service.NewApp(root); err != nil {
 		t.Fatalf("restart with rejected observation: %v", err)

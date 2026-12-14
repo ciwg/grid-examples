@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/transport"
@@ -80,23 +81,43 @@ func (app *App) StartDTLSPeerDelivery(ctx context.Context, peerConfig DTLSPeerCo
 func (app *App) deliverDTLSPeer(ctx context.Context, identity transport.DTLSIdentity, peerInvite DTLSPeerInvite) {
 	peerCertificateDER, err := base64.StdEncoding.DecodeString(peerInvite.CertificateBase64)
 	if err != nil {
+		log.Printf("grid dtls peer invitation decode: %v", err)
 		return
 	}
-	var deliveryOffset uint64
+	ledger, err := openDTLSDeliveryLedger(filepath.Join(app.dataRoot, "dtls", "peers", peerLedgerName(peerInvite.CertificateFingerprint)))
+	if err != nil {
+		log.Printf("grid dtls peer delivery ledger: %v", err)
+		return
+	}
 	deliveryTicker := time.NewTicker(dtlsPeerDeliveryInterval)
 	defer deliveryTicker.Stop()
 	for {
-		messages, nextOffset := app.PeerMessagesSince(deliveryOffset, defaultFeedLimit)
-		deliveredAll := true
-		for _, message := range messages {
-			receipt, sendErr := transport.DTLSSend(peerInvite.Endpoint, identity, peerCertificateDER, peerInvite.CertificateFingerprint, []byte(message))
-			if sendErr != nil || string(receipt) != "accepted" {
-				deliveredAll = false
-				break
+		entries, nextOffset := app.PeerEntriesSince(ledger.scanOffset(), defaultFeedLimit)
+		if len(entries) > 0 {
+			if err := ledger.add(entries, nextOffset); err != nil {
+				log.Printf("grid dtls peer queue %s: %v", peerInvite.Endpoint, err)
 			}
 		}
-		if len(messages) > 0 && deliveredAll {
-			deliveryOffset = nextOffset
+		for _, pending := range ledger.pending() {
+			receipt, sendErr := transport.DTLSSend(peerInvite.Endpoint, identity, peerCertificateDER, peerInvite.CertificateFingerprint, []byte(pending.Entry.RawBase64))
+			if sendErr != nil || string(receipt) != "accepted" {
+				deliveryErr := sendErr
+				if deliveryErr == nil {
+					deliveryErr = fmt.Errorf("unexpected receipt %q", string(receipt))
+				}
+				if err := ledger.markFailed(pending.Entry.EnvelopeCID, deliveryErr); err != nil {
+					log.Printf("grid dtls peer failure record %s: %v", peerInvite.Endpoint, err)
+				}
+				if sendErr != nil {
+					log.Printf("grid dtls peer delivery to %s: %v", peerInvite.Endpoint, sendErr)
+				} else {
+					log.Printf("grid dtls peer delivery to %s: receipt %q", peerInvite.Endpoint, string(receipt))
+				}
+				continue
+			}
+			if err := ledger.markDelivered(pending.Entry.EnvelopeCID); err != nil {
+				log.Printf("grid dtls peer delivery receipt record %s: %v", peerInvite.Endpoint, err)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -104,4 +125,8 @@ func (app *App) deliverDTLSPeer(ctx context.Context, identity transport.DTLSIden
 		case <-deliveryTicker.C:
 		}
 	}
+}
+
+func peerLedgerName(fingerprint string) string {
+	return strings.ToLower(strings.TrimSpace(fingerprint)) + ".json"
 }

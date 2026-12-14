@@ -40,7 +40,7 @@ func TestServerNotifiesAwarenessSubscribersImmediately(t *testing.T) {
 	updates, unsubscribe := server.subscribeAwareness("demo")
 	defer unsubscribe()
 
-	if err := app.UpdateAwareness("demo", "browser-a", 7, 7, true, "Alice", "#1d6fd6", "browser"); err != nil {
+	if err := app.UpdateAwareness("demo", "browser-a", 7, 7, true, "Alice", "#1d6fd6", "browser", ""); err != nil {
 		t.Fatalf("update awareness: %v", err)
 	}
 

@@ -261,7 +261,14 @@ function applyLocalText(content) {
   // Source: DI-sulod; DI-larok
   const change = Automerge.getLastLocalChange(state.doc);
   if (change) {
-    postChange(change).catch((error) => send({ type: "error", message: error.stack || error.message }));
+    postChange(change)
+      // Intent: A WebSocket send queues its frame without a server receipt.
+      // Give the node one event-loop turn to persist the signed change before
+      // replacing its snapshot, so a snapshot request cannot race ahead of the
+      // very mutation it is meant to preserve. Source: DI-pirov.
+      .then(() => new Promise((resolve) => setTimeout(resolve, 100)))
+      .then(() => postSnapshot())
+      .catch((error) => send({ type: "error", message: error.stack || error.message }));
   }
 }
 
@@ -403,6 +410,21 @@ async function postChange(changeBytes) {
   });
 }
 
+async function postSnapshot() {
+  if (!state.documentId) {
+    return;
+  }
+  // Intent: Persist the exact Automerge replica after either a local Neovim
+  // edit or a remote direct-DTLS change. A visible buffer alone cannot recover
+  // correctly after a node restart if its stored snapshot remains stale.
+  // Source: DI-pirov.
+  await postJSON(`${basePath()}/snapshot`, {
+    participant_id: state.participantId,
+    text_base64: bytesToBase64(new TextEncoder().encode(getText())),
+    replica_base64: bytesToBase64(Automerge.save(state.doc)),
+  });
+}
+
 async function getJSON(url) {
   return requestJSON("GET", url);
 }
@@ -503,6 +525,7 @@ async function receiveMany(records) {
     }
   }
   if (changed && state.openedSent) {
+    await postSnapshot();
     send({
       type: "changed",
       content: getText(),
@@ -678,6 +701,10 @@ async function handleSyncSocketMessage(raw) {
   }
   if (payload.type === "sync-posted") {
     setRelayConnected(true);
+    // Intent: Expose the local-node receipt to the Neovim embodiment so
+    // automated direct-DTLS proofs can distinguish an unsent local edit from
+    // a later peer-delivery failure. Source: DI-pirov.
+    send({ type: "sync-posted", record: payload.record || null });
     return;
   }
   if (payload.type === "error") {
@@ -745,6 +772,8 @@ function mutationHeaders(method, pathname) {
     capability = state.capabilities.sync || "";
   } else if (pathname.endsWith("/awareness")) {
     capability = state.capabilities.awareness || "";
+  } else if (pathname.endsWith("/snapshot")) {
+    capability = state.capabilities.sync || "";
   } else if (pathname.endsWith("/metadata")) {
     capability = state.capabilities.metadata || "";
   } else if (pathname.endsWith("/publish")) {

@@ -328,6 +328,7 @@ func (server *Server) handleAwareness(writer http.ResponseWriter, request *http.
 			DisplayName   string `json:"display_name"`
 			Color         string `json:"color"`
 			Embodiment    string `json:"embodiment"`
+			ReplicaCID    string `json:"replica_cid"`
 		}
 		if err := decodeJSONBody(writer, request, &payload); err != nil {
 			http.Error(writer, err.Error(), http.StatusBadRequest)
@@ -337,7 +338,7 @@ func (server *Server) handleAwareness(writer http.ResponseWriter, request *http.
 			http.Error(writer, err.Error(), http.StatusForbidden)
 			return
 		}
-		if err := server.app.UpdateAwareness(documentID, payload.ParticipantID, payload.Cursor, payload.Head, payload.Typing, payload.DisplayName, payload.Color, payload.Embodiment); err != nil {
+		if err := server.app.UpdateAwareness(documentID, payload.ParticipantID, payload.Cursor, payload.Head, payload.Typing, payload.DisplayName, payload.Color, payload.Embodiment, payload.ReplicaCID); err != nil {
 			http.Error(writer, err.Error(), http.StatusBadRequest)
 			return
 		}

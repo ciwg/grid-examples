@@ -14,7 +14,7 @@ complete implemented scope and non-claims are recorded in the
 | Local draft profile | Current pCID | Canonical local source | Implemented role |
 | --- | --- | --- |
 | `live-document` | `bafkreidoqtzj76jlzzbytfrtni655k6zk4ymo2zuhgwnzqfiz6wtrgzwje` | [`protocols/live-document.md`](../protocols/live-document.md) | Relay-signed CRDT change carriage and embodiment-local replica convergence. |
-| `live-awareness` | `bafkreidowbo76hmjrcqfa6l5ahmftlejqtjuzqgzusqjrxjnkngksntsl4` | [`protocols/live-awareness.md`](../protocols/live-awareness.md) | Relay-signed latest-state presence carriage and local presentation. |
+| `live-awareness` | `bafkreiftpasvtmwbfa6ney4ff22gyh22pmlwoksnqvvhg2l7s6euuopjoq` | [`protocols/live-awareness.md`](../protocols/live-awareness.md) | Relay-signed latest-state presence carriage, applied-replica observation, and local presentation. |
 | `document-metadata` | `bafkreih7sut3exri37qperlyvohk74vmreppzmcoxenjzozj6zkblanday` | [`protocols/document-metadata.md`](../protocols/document-metadata.md) | Relay-signed current metadata and catalog search. |
 | `publish-document` | `bafkreibhvpjr5uddw5z5qmkkowfucawuvzr7hafvsc5djetkax3s6amt3a` | [`protocols/publish-document.md`](../protocols/publish-document.md) | Relay-signed publish manifests and CAS-backed local import/exchange resolution. |
 | `restore-published-version` | `bafkreicugmkq4edygey752uexzxrte3rcvhldepptc7fzwf44qpfxijlgm` | [`protocols/restore-published-version.md`](../protocols/restore-published-version.md) | One relay-signed restore promise that names immutable publish provenance and carries its exact continuing CRDT change. |
@@ -39,6 +39,7 @@ Each local node owns:
 - publish manifest signing and resolution
 - CAS object persistence
 - direct peer invitations, certificate pinning, and DTLS delivery retry
+- per-peer durable delivery ledgers, including pending and failed envelopes
 
 The browser UI and the Neovim sidecar own:
 
@@ -103,8 +104,11 @@ capability audience fields are scoped local inputs. Source: `DI-hadil`;
 ### `live-awareness`
 
 - carries cursor, selection, display name, color, and typing presence
+- carries an optional embodiment-observed Automerge replica identifier for
+  visible convergence reporting
 - is human-facing and ephemeral
-- is kept separate from document truth
+- is kept separate from document truth; an observation is not authority over
+  the document
 
 ### `publish-document`
 
@@ -147,6 +151,8 @@ The relay data root stores:
 - CAS-backed published replica bytes
 - CAS-backed restore envelopes, whose payloads carry the source manifest CID
   and exact continuing CRDT change
+- `dtls/peers/*.json` durable per-peer delivery ledgers for envelopes awaiting
+  direct-DTLS acknowledgement
 
 These are the durable artifacts the relay can verify and serve back later.
 

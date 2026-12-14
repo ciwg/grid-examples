@@ -1,12 +1,14 @@
 # grid-editor UI example
 
-This page explains the browser UI for `grid-editor`.
+This page explains the browser UI for the Ex3.5 `grid-editor` example.
 
-The browser is a thin working surface on top of the local Go relay. The relay
+The browser is a thin working surface on top of its local Go node. The node
 owns the signing identity, protocol selection, append-only log, CAS-backed
-objects, and shared relay-backed metadata. The browser owns the local editing
-experience, local CRDT replica, and some workflow/review conveniences. Source:
-`DI-lodug`; `DI-ramuv`; `DI-larok`; `DI-loruk`; `DI-sukip`.
+objects, shared metadata, and direct-DTLS peer delivery. The browser normally
+uses a WebRTC DataChannel (DTLS-backed) to that node; it never opens raw
+DTLS/UDP itself. The browser owns the local editing experience, local CRDT
+replica, and some workflow/review conveniences. Source: `DI-pirov`;
+`DI-lodug`; `DI-ramuv`; `DI-larok`; `DI-sukip`.
 
 ![grid-editor screen description](./screen-description.png)
 

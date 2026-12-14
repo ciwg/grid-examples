@@ -11,6 +11,8 @@
 The screenshot shows the default `paper` theme with the `demo` document open and the page loaded near the top of the layout.
 
 Important note:
+- this screenshot was captured before the Ex3.5 direct-DTLS node work and is
+  a historical shell image, not transport or convergence proof
 - this screenshot was captured **before** the later sidebar reorder that moved
   `PromiseGrid Flow` above `Document`
 - the current code now places `PromiseGrid Flow` first in the left sidebar,
@@ -79,10 +81,9 @@ Elements:
 Flow diagram labels:
 - `Browser`
 - `signed grid message`
-- `Relay`
-- `peer feed`
-- `Peer relay`
+- `Local node`
 - `direct DTLS peer delivery`
+- `Peer node`
 - `Other editor`
 
 Visible in screenshot:

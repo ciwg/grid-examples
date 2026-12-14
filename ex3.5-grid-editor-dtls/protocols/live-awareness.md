@@ -30,6 +30,8 @@ The current payload is a CBOR map with these fields:
 - `typing`: transient typing hint
 - `lamport`: per-author logical clock used for deterministic latest-state choice
 - `embodiment`: optional embodiment hint such as `browser` or `nvim`
+- `replica_cid`: optional content identifier of the Automerge replica the
+  embodiment has actually applied; a peer observation, not document authority
 
 ## Projection
 

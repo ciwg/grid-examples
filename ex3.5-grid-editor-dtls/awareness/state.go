@@ -12,6 +12,7 @@ type PeerState struct {
 	Typing        bool   `json:"typing"`
 	Lamport       uint64 `json:"lamport"`
 	Embodiment    string `json:"embodiment"`
+	ReplicaCID    string `json:"replica_cid,omitempty"`
 	MessageCID    string `json:"message_cid"`
 	LastSeenAt    string `json:"last_seen_at"`
 }
@@ -45,6 +46,7 @@ func Apply(index Index, message Message, messageCID string, observedAt time.Time
 		Typing:        message.Typing,
 		Lamport:       message.Lamport,
 		Embodiment:    message.Embodiment,
+		ReplicaCID:    message.ReplicaCID,
 		MessageCID:    messageCID,
 		LastSeenAt:    observedAt.UTC().Format(time.RFC3339),
 	}

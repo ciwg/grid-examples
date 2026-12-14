@@ -11,7 +11,7 @@ specification doc-CID. Source: `DI-hadil`.
 | Local draft profile | Current pCID | Implemented components |
 | --- | --- | --- |
 | `live-document` | `bafkreidoqtzj76jlzzbytfrtni655k6zk4ymo2zuhgwnzqfiz6wtrgzwje` | Relay-signed Automerge change storage/relay, browser replica over WebRTC DataChannel (DTLS-backed), and Neovim sidecar replica over its compatibility carriage. |
-| `live-awareness` | `bafkreidowbo76hmjrcqfa6l5ahmftlejqtjuzqgzusqjrxjnkngksntsl4` | Relay-signed latest-state presence feed, browser WebRTC DataChannel presentation, and Neovim sidecar presentation. |
+| `live-awareness` | `bafkreiftpasvtmwbfa6ney4ff22gyh22pmlwoksnqvvhg2l7s6euuopjoq` | Relay-signed latest-state presence feed, applied-replica observation, browser WebRTC DataChannel presentation, and Neovim sidecar presentation. |
 | `document-metadata` | `bafkreih7sut3exri37qperlyvohk74vmreppzmcoxenjzozj6zkblanday` | Relay-signed latest-state document metadata and relay-backed catalog search. |
 | `publish-document` | `bafkreibhvpjr5uddw5z5qmkkowfucawuvzr7hafvsc5djetkax3s6amt3a` | Relay-signed publish manifests, CAS-backed text/replica objects, and local import/exchange resolution. |
 | `restore-published-version` | `bafkreicugmkq4edygey752uexzxrte3rcvhldepptc7fzwf44qpfxijlgm` | Capability-gated, relay-signed current-time restore promises that name a published manifest and carry one exact continuing Automerge change. |

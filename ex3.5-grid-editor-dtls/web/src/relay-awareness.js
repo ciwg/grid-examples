@@ -11,6 +11,7 @@ export class RelayAwarenessClient {
     };
     this.selection = { anchor: 0, head: 0 };
     this.typing = false;
+    this.replicaCID = "";
     this.remoteStates = new Map();
     this.listeners = new Map();
     this.pollTimer = null;
@@ -41,6 +42,7 @@ export class RelayAwarenessClient {
       user: { ...this.user },
       selection: { ...this.selection },
       typing: this.typing,
+      replicaCID: this.replicaCID,
       lastSeenAt: new Date().toISOString(),
     });
     return states;
@@ -190,6 +192,7 @@ export class RelayAwarenessClient {
         typing: Boolean(peer.typing),
         lastSeenAt: peer.last_seen_at || null,
         embodiment: peer.embodiment || "",
+        replicaCID: peer.replica_cid || "",
       });
     }
     this.emit("change");
@@ -206,6 +209,7 @@ export class RelayAwarenessClient {
         display_name: this.user.name,
         color: this.user.color,
         embodiment: "browser",
+        replica_cid: this.replicaCID,
       }));
       return;
     }
@@ -229,6 +233,7 @@ export class RelayAwarenessClient {
         display_name: this.user.name,
         color: this.user.color,
         embodiment: "browser",
+        replica_cid: this.replicaCID,
       }),
     });
     if (!response.ok) {
@@ -279,6 +284,15 @@ export class RelayAwarenessClient {
     this.emit("change");
   }
 
+  setReplicaCID(replicaCID) {
+    if (this.replicaCID === replicaCID) {
+      return;
+    }
+    this.replicaCID = replicaCID;
+    this.broadcast().catch((error) => this.emit("error", error));
+    this.emit("change");
+  }
+
   handleSocketMessage(raw) {
     const payload = JSON.parse(raw);
     if (payload.type === "awareness-state") {
@@ -296,6 +310,7 @@ export class RelayAwarenessClient {
           typing: Boolean(peer.typing),
           lastSeenAt: peer.last_seen_at || null,
           embodiment: peer.embodiment || "",
+          replicaCID: peer.replica_cid || "",
         });
       }
       this.emit("change");

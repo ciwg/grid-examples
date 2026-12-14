@@ -109,6 +109,37 @@ test("recoverFromRelayHistory replays sync feed when startup stayed empty", asyn
   }
 });
 
+test("reconcile replays a direct-node record that arrived after browser startup", async () => {
+  const { AutomergeRelayClient } = await import("./automerge-relay.js");
+  const source = new AutomergeRelayClient({ basePath: "/api/local/documents/demo", participantID: "framework", documentID: "demo", awareness: { on() {} }, capabilities: {} });
+  source.postChange = async () => {};
+  source.initialSyncReady = true;
+  source.replaceText("direct node replay");
+  await Promise.resolve();
+
+  const record = {
+    participant_id: "framework",
+    recipient_id: "",
+    envelope_cid: "direct-node-cid",
+    message_base64: Buffer.from(Automerge.getLastLocalChange(source.doc)).toString("base64"),
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({
+    ok: true,
+    async json() {
+      return { document_id: "demo", messages: [record], next_offset: 7 };
+    },
+  });
+  try {
+    const target = new AutomergeRelayClient({ basePath: "/api/local/documents/demo", participantID: "cdint", documentID: "demo", awareness: { on() {} }, capabilities: {} });
+    await target.reconcile();
+    assert.equal(target.getText(), "direct node replay");
+    assert.equal(target.offset, 7);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("recoverFromRelayHistory replays from offset zero when a primed snapshot is blank", async () => {
   const { AutomergeRelayClient } = await import("./automerge-relay.js");
   const source = new AutomergeRelayClient({

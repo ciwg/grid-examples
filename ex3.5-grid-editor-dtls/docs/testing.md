@@ -113,10 +113,64 @@ Run the exact browser/direct-node acceptance group with:
 go test ./service -run 'TestHeadlessBrowser(EditorsConvergeThroughDirectDTLS|AndNeovimConvergeThroughDirectDTLS|DirectDTLSRetriesAfterReceiverRestart)' -count=1
 ```
 
-Run `scripts/test-two-host-dtls.sh` with `DTLS_REMOTE_SSH` and
-`DTLS_REMOTE_ROOT` to automate the Tailscale/private-network proof against a
-second host. The script is intentionally not silently skipped: the acceptance
-suite is incomplete until that command passes against a reachable second host.
+Run `make dtls-docker-proof` (or `scripts/test-two-host-dtls.sh docker`) to automate a reproducible,
+internal-Docker-network proof with two separate node containers, independent
+data roots, and direct DTLS/UDP as their only inter-node route. This is a
+network-namespace deployment proof, not a claim that two physical hosts or
+Tailscale have been exercised.
+
+Run `scripts/test-two-host-dtls.sh ssh` with `DTLS_REMOTE_SSH` and
+`DTLS_REMOTE_ROOT` to exercise the documented Tailscale/private-network path
+against a reachable second host. This real-host proof passed on 2026-12-12.
+The script is intentionally not silently skipped, so every different
+private-network deployment has reproducible evidence rather than an
+assumption that Docker simulation covers it.
+
+### Physical-host acceptance proofs
+
+The following commands require `DTLS_REMOTE_SSH` to identify a reachable
+second Tailscale host. Each creates fresh relay data roots and browser profiles,
+uses direct raw DTLS/UDP as its only inter-node route, stores evidence below a
+new `/tmp/ex3.5-dtls-*-proof.*` directory, and removes only the temporary
+processes it launched:
+
+```bash
+DTLS_REMOTE_SSH=cdint make dtls-two-host-acceptance-proof
+```
+
+The aggregate target runs the three focused commands in order. To investigate
+one failure without rerunning the others, use `dtls-two-host-browser-proof`,
+`dtls-two-host-neovim-browser-proof`, or `dtls-two-host-recovery-proof`
+directly.
+
+`dtls-two-host-browser-proof` starts headed Chrome on Framework and cdint,
+applies browser edits in both directions, then requires equal rendered-text
+and Automerge-replica hashes. Its DOM and screenshot artifacts also require
+Framework's `#1d6fd6` and cdint's `#d66f1d` name/color presence evidence.
+Each captured browser must show a local replica identifier, a peer-observed
+replica identifier equal to it, a green `converged with 1 peer` pill, and a
+green main status; the harness rejects a stale `not converged` status even if
+the document text has already matched.
+
+`dtls-two-host-neovim-browser-proof` drives the actual Grid Editor Neovim
+plugin on Framework with `nvim --headless` and a headed Chrome session on
+cdint. It requires bidirectional text and replica convergence plus the
+browser's Framework/cdint color-aware presence evidence. This proves the
+plugin integration but is not a normal visible Neovim-window usability test.
+
+`dtls-two-host-recovery-proof` routes Framework's direct DTLS packets through
+a test-only UDP loss-and-duplicate proxy. It requires the proxy to record
+dropped and duplicated packets, then replays the exact accepted signed
+document envelope through a fresh direct-DTLS session and requires cdint's
+document count to remain one,
+then stops cdint's relay while Framework writes again. Before restart, it
+captures and asserts a persisted delivery ledger with a failed retry and a
+pending envelope. After restart, it requires equal text and replica bytes,
+exactly two durable document messages at each node (deduplication after the
+injected duplicate), and two
+fresh headed cdint browser sessions that render the restarted text. This does
+not establish arbitrary NAT traversal or public-Internet reachability; it
+proves the documented two-host/Tailscale deployment path. Source: `DI-pirov`.
 
 ## Test layers and their claims
 

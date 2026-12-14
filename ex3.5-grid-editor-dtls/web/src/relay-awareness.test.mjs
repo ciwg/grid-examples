@@ -70,6 +70,7 @@ test("awareness websocket fallback does not wait for an empty document snapshot"
       display_name: "Browser A",
       color: "#1d6fd6",
       embodiment: "browser",
+      replica_cid: "",
     });
     client.disconnect();
   } finally {
