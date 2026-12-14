@@ -1,7 +1,7 @@
 import { createEditor } from "./editor.js";
 import { RelayAwarenessClient } from "./relay-awareness.js";
 import { AutomergeRelayClient } from "./automerge-relay.js";
-import { bearerHeaders, bootstrapRemoteSession } from "./live-transport.js";
+import { bearerHeaders, bootstrapRemoteSession, consumeBrowserHandoff } from "./live-transport.js";
 import { PreferencesStore, defaultShortcuts, formatShortcut } from "./preferences.js";
 import { DocumentRegistry, generateDemoText, templateCatalog } from "./documents.js";
 import { normalizeBrowserColor } from "./color.js";
@@ -125,10 +125,15 @@ const settingsFields = {
 const preferences = new PreferencesStore();
 const registry = new DocumentRegistry();
 
+const startupParameters = new URLSearchParams(window.location.search);
+const startupHandoff = startupParameters.get("handoff") || "";
+const startupHandoffParticipant = startupParameters.get("participant_id") || "";
+
 const state = {
-  documentID: new URLSearchParams(window.location.search).get("doc") || "demo",
-  accessToken: new URLSearchParams(window.location.search).get("access_token") || "",
-  participantID: getOrCreateParticipantID(),
+  documentID: startupParameters.get("doc") || "demo",
+  accessToken: startupHandoff ? "" : startupParameters.get("access_token") || "",
+  handoff: startupHandoff,
+  participantID: startupHandoff ? startupHandoffParticipant : getOrCreateParticipantID(),
   editor: null,
   awareness: null,
   relay: null,
@@ -224,7 +229,9 @@ async function bootDocument(documentID) {
   state.documentID = documentID;
   state.metadata = normalizeMetadataRecord(documentID, {});
   docIDInput.value = documentID;
-  updateDocumentURL(documentID);
+  if (!state.handoff) {
+    updateDocumentURL(documentID);
+  }
   updateShareLink(documentID);
   registry.openTab(documentID);
   const documentMeta = registry.touchViewed(documentID);
@@ -245,7 +252,20 @@ async function bootDocument(documentID) {
   editorRoot.innerHTML = "";
 
   const basePath = `/api/local/documents/${encodeURIComponent(documentID)}`;
-  const remoteSession = await bootstrapRemoteSession(basePath, state.participantID, state.accessToken);
+  const remoteSession = state.handoff
+    ? await consumeBrowserHandoff(basePath, state.participantID, state.handoff)
+    : await bootstrapRemoteSession(basePath, state.participantID, state.accessToken);
+  if (state.handoff) {
+    // Intent: A browser may transiently receive the opaque one-time exchange
+    // in a URL, but it must never retain it after successful consumption.
+    // Source: DI-sokor.
+    state.handoff = "";
+    const cleanURL = new URL(window.location.href);
+    cleanURL.searchParams.delete("handoff");
+    cleanURL.searchParams.delete("participant_id");
+    cleanURL.searchParams.delete("access_token");
+    window.history.replaceState({}, "", cleanURL.toString());
+  }
   const awareness = new RelayAwarenessClient({
     basePath,
     participantID: state.participantID,

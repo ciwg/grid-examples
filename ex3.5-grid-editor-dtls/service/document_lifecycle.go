@@ -72,12 +72,23 @@ type idempotentDocumentCreate struct {
 	DocumentID    string `json:"document_id"`
 }
 
+// browserHandoffRecord contains only the digest of a browser-facing handoff.
+// The raw bearer value is intentionally never durable so a lifecycle file,
+// backup, or diagnostic cannot grant browser access. Source: DI-sokor.
+type browserHandoffRecord struct {
+	DocumentID    string `json:"document_id"`
+	ParticipantID string `json:"participant_id"`
+	ExpiresAt     string `json:"expires_at"`
+	ConsumedAt    string `json:"consumed_at,omitempty"`
+}
+
 type documentLifecycleState struct {
 	Documents       map[string]DocumentRecord           `json:"documents"`
 	Snapshots       map[string]ReviewSnapshot           `json:"snapshots"`
 	SnapshotOrder   map[string][]string                 `json:"snapshot_order"`
 	LiveSnapshots   map[string]lifecycleSnapshot        `json:"live_snapshots"`
 	IdempotencyKeys map[string]idempotentDocumentCreate `json:"idempotency_keys"`
+	BrowserHandoffs map[string]browserHandoffRecord     `json:"browser_handoffs"`
 }
 
 type documentLifecycleStore struct {
@@ -119,6 +130,35 @@ func (store *documentLifecycleStore) initializeMaps() {
 	if store.state.IdempotencyKeys == nil {
 		store.state.IdempotencyKeys = map[string]idempotentDocumentCreate{}
 	}
+	if store.state.BrowserHandoffs == nil {
+		store.state.BrowserHandoffs = map[string]browserHandoffRecord{}
+	}
+}
+
+func (store *documentLifecycleStore) createBrowserHandoff(tokenHash string, record browserHandoffRecord) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.state.BrowserHandoffs[tokenHash] = record
+	return store.saveLocked()
+}
+
+func (store *documentLifecycleStore) consumeBrowserHandoff(tokenHash string, documentID string, participantID string, now time.Time) error {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	record, found := store.state.BrowserHandoffs[tokenHash]
+	if !found || record.DocumentID != documentID || record.ParticipantID != participantID || record.ConsumedAt != "" {
+		return fmt.Errorf("browser handoff denied")
+	}
+	expiresAt, err := time.Parse(time.RFC3339, record.ExpiresAt)
+	if err != nil || !now.Before(expiresAt) {
+		return fmt.Errorf("browser handoff denied")
+	}
+	// Intent: Mark the matching opaque handoff consumed in the same durable
+	// lifecycle write that verifies its binding so a replay cannot receive a
+	// second capability set after a restart. Source: DI-sokor.
+	record.ConsumedAt = now.UTC().Format(time.RFC3339Nano)
+	store.state.BrowserHandoffs[tokenHash] = record
+	return store.saveLocked()
 }
 
 func (store *documentLifecycleStore) saveLocked() error {

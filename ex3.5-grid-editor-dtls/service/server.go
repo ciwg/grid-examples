@@ -51,6 +51,7 @@ func (server *Server) Handler() http.Handler {
 	mux.HandleFunc("/style.css", server.handleStyleCSS)
 	mux.HandleFunc("/api/meta", server.handleMeta)
 	mux.HandleFunc("/api/document-lifecycle/session", server.handleDocumentLifecycleSession)
+	mux.HandleFunc("/api/browser-handoffs", server.handleBrowserHandoffs)
 	mux.HandleFunc("/api/documents", server.handleDocuments)
 	mux.HandleFunc("/api/documents/", server.handleDocumentAPI)
 	mux.HandleFunc("/api/snapshots/", server.handleSnapshotAPI)
@@ -178,6 +179,48 @@ func (server *Server) handleDocumentLifecycleSession(writer http.ResponseWriter,
 		return
 	}
 	writeJSON(writer, http.StatusOK, session)
+}
+
+func (server *Server) handleBrowserHandoffs(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPost {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := server.requireBrowserHandoffBootstrap(request); err != nil {
+		http.Error(writer, "bootstrap authorization denied", http.StatusForbidden)
+		return
+	}
+	request.Body = http.MaxBytesReader(writer, request.Body, 8*1024)
+	var payload struct {
+		DocumentID       string `json:"document_id"`
+		ParticipantID    string `json:"participant_id"`
+		ExpiresInSeconds int    `json:"expires_in_seconds"`
+	}
+	if err := decodeJSONBody(writer, request, &payload); err != nil {
+		http.Error(writer, "invalid browser handoff request", http.StatusBadRequest)
+		return
+	}
+	handoff, err := server.app.CreateBrowserHandoff(BrowserHandoffRequest{DocumentID: payload.DocumentID, ParticipantID: payload.ParticipantID, ExpiresInSeconds: payload.ExpiresInSeconds})
+	if err != nil {
+		status := http.StatusBadRequest
+		if err.Error() == "document not found" {
+			status = http.StatusNotFound
+		}
+		http.Error(writer, err.Error(), status)
+		return
+	}
+	// Intent: Return only an opaque, one-time browser exchange URL. The
+	// long-lived bootstrap credential authenticates this server-to-server call
+	// but is never represented in a browser-facing value. Source: DI-sokor.
+	query := url.Values{}
+	query.Set("doc", handoff.DocumentID)
+	query.Set("handoff", handoff.Token)
+	query.Set("participant_id", handoff.ParticipantID)
+	writeJSON(writer, http.StatusCreated, map[string]any{
+		"document_id": handoff.DocumentID, "participant_id": handoff.ParticipantID,
+		"expires_at":  handoff.ExpiresAt,
+		"handoff_url": requestBaseURL(request) + "/?" + query.Encode(),
+	})
 }
 
 func (server *Server) handleDocumentAPI(writer http.ResponseWriter, request *http.Request) {
@@ -418,6 +461,8 @@ func (server *Server) handleLocalDocument(writer http.ResponseWriter, request *h
 		server.handleSnapshot(writer, request, documentID)
 	case "session":
 		server.handleSession(writer, request, documentID)
+	case "browser-handoff":
+		server.handleBrowserHandoff(writer, request, documentID)
 	case "sync-socket":
 		server.handleSyncSocket(writer, request, documentID)
 	case "webrtc-offer":
@@ -656,6 +701,35 @@ func (server *Server) handleSession(writer http.ResponseWriter, request *http.Re
 	writeJSON(writer, http.StatusOK, session)
 }
 
+func (server *Server) handleBrowserHandoff(writer http.ResponseWriter, request *http.Request, documentID string) {
+	if request.Method != http.MethodPost {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	request.Body = http.MaxBytesReader(writer, request.Body, 8*1024)
+	var payload struct {
+		Handoff       string `json:"handoff"`
+		ParticipantID string `json:"participant_id"`
+	}
+	if err := decodeJSONBody(writer, request, &payload); err != nil {
+		http.Error(writer, "browser handoff denied", http.StatusForbidden)
+		return
+	}
+	session, err := server.app.ConsumeBrowserHandoff(documentID, payload.ParticipantID, payload.Handoff)
+	if err != nil {
+		// Intent: Preserve the opaque handoff's secrecy in diagnostics and make
+		// every failed consumption indistinguishable to browser callers. Source:
+		// DI-sokor.
+		if diagnosticErr := server.app.RecordAdmissionDiagnostic("browser-handoff", "browser handoff denied"); diagnosticErr != nil {
+			http.Error(writer, "browser handoff denied", http.StatusForbidden)
+			return
+		}
+		http.Error(writer, "browser handoff denied", http.StatusForbidden)
+		return
+	}
+	writeJSON(writer, http.StatusOK, session)
+}
+
 func (server *Server) handleMetadata(writer http.ResponseWriter, request *http.Request, documentID string) {
 	switch request.Method {
 	case http.MethodGet:
@@ -861,6 +935,19 @@ func (server *Server) requireSessionBootstrap(request *http.Request) error {
 		return fmt.Errorf("%w (record admission diagnostic: %v)", err, diagnosticErr)
 	}
 	return err
+}
+
+func (server *Server) requireBrowserHandoffBootstrap(request *http.Request) error {
+	// Intent: Make the DataTracker handoff creator an explicitly
+	// server-to-server endpoint: only the protected header authenticates it,
+	// never a URL parameter or a loopback shortcut. Source: DI-sokor.
+	if server.app.RemoteAccessEnabled() && server.app.ValidateRemoteAccessToken(request.Header.Get("X-Grid-Access-Token")) {
+		return nil
+	}
+	if diagnosticErr := server.app.RecordAdmissionDiagnostic("browser-handoff", "bootstrap authorization denied"); diagnosticErr != nil {
+		return fmt.Errorf("bootstrap authorization denied: %w", diagnosticErr)
+	}
+	return fmt.Errorf("bootstrap authorization denied")
 }
 
 func decodeJSONBody(writer http.ResponseWriter, request *http.Request, value any) error {

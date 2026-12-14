@@ -27340,6 +27340,21 @@ async function bootstrapRemoteSession(basePath, participantID, accessToken) {
   }
   return await response.json();
 }
+async function consumeBrowserHandoff(basePath, participantID, handoff) {
+  if (!handoff) {
+    return null;
+  }
+  const url = new URL(`${basePath}/browser-handoff`, globalThis.window?.location?.origin || "http://127.0.0.1");
+  const response = await fetch(url.toString(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ handoff, participant_id: participantID })
+  });
+  if (!response.ok) {
+    throw new Error(`browser handoff failed: ${response.status}`);
+  }
+  return await response.json();
+}
 function bearerHeaders(capability) {
   if (!capability) {
     return {};
@@ -33313,10 +33328,14 @@ var settingsFields = {
 };
 var preferences = new PreferencesStore();
 var registry = new DocumentRegistry();
+var startupParameters = new URLSearchParams(window.location.search);
+var startupHandoff = startupParameters.get("handoff") || "";
+var startupHandoffParticipant = startupParameters.get("participant_id") || "";
 var state = {
-  documentID: new URLSearchParams(window.location.search).get("doc") || "demo",
-  accessToken: new URLSearchParams(window.location.search).get("access_token") || "",
-  participantID: getOrCreateParticipantID(),
+  documentID: startupParameters.get("doc") || "demo",
+  accessToken: startupHandoff ? "" : startupParameters.get("access_token") || "",
+  handoff: startupHandoff,
+  participantID: startupHandoff ? startupHandoffParticipant : getOrCreateParticipantID(),
   editor: null,
   awareness: null,
   relay: null,
@@ -33397,7 +33416,9 @@ async function bootDocument(documentID) {
   state.documentID = documentID;
   state.metadata = normalizeMetadataRecord(documentID, {});
   docIDInput.value = documentID;
-  updateDocumentURL(documentID);
+  if (!state.handoff) {
+    updateDocumentURL(documentID);
+  }
   updateShareLink(documentID);
   registry.openTab(documentID);
   const documentMeta = registry.touchViewed(documentID);
@@ -33416,7 +33437,15 @@ async function bootDocument(documentID) {
   state.traceEntries = [];
   editorRoot.innerHTML = "";
   const basePath = `/api/local/documents/${encodeURIComponent(documentID)}`;
-  const remoteSession = await bootstrapRemoteSession(basePath, state.participantID, state.accessToken);
+  const remoteSession = state.handoff ? await consumeBrowserHandoff(basePath, state.participantID, state.handoff) : await bootstrapRemoteSession(basePath, state.participantID, state.accessToken);
+  if (state.handoff) {
+    state.handoff = "";
+    const cleanURL = new URL(window.location.href);
+    cleanURL.searchParams.delete("handoff");
+    cleanURL.searchParams.delete("participant_id");
+    cleanURL.searchParams.delete("access_token");
+    window.history.replaceState({}, "", cleanURL.toString());
+  }
   const awareness = new RelayAwarenessClient({
     basePath,
     participantID: state.participantID,

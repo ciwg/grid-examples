@@ -139,6 +139,32 @@ on node B to read the exact Markdown source. The browser/direct-DTLS test
 then edits from node B after node A freezes a reviewed snapshot and verifies
 the snapshot still exports the original Markdown.
 
+### Safe DataTracker browser handoff
+
+`service.TestBrowserHandoffIsOneTimeBoundAndDocumentScoped` is the endpoint
+acceptance proof for the server-to-server handoff contract. It requires the
+bootstrap credential in `X-Grid-Access-Token` (and rejects the legacy query
+shape), proves one successful exchange, replay rejection, expiry rejection,
+participant and document mismatch rejection, and document-scoped capability
+enforcement. It also inspects browser-facing HTML, the generated URL, durable
+lifecycle state, admission diagnostics, message logs, and observation logs to
+prove neither the bootstrap value nor an opaque handoff value leaks there.
+The browser JavaScript companion test,
+`web/src/live-transport.test.mjs`, verifies the exchange sends only the opaque
+handoff and participant ID, sends no bootstrap header, and performs no browser
+storage write. Existing lifecycle create/snapshot/export preservation remains
+covered by `service.TestDocumentLifecycleRemoteCapabilityCreatesAndSnapshots`.
+
+Run the focused contract suite from the exercise root:
+
+```bash
+go test ./service -run 'Test(BrowserHandoffIsOneTimeBoundAndDocumentScoped|DocumentLifecycleRemoteCapabilityCreatesAndSnapshots)' -count=1
+(cd web && npm test)
+```
+
+The exact provider request/response contract is in
+[browser-handoff-api.md](browser-handoff-api.md). Source: `DI-sokor`.
+
 Run the focused lifecycle proof with:
 
 ```bash

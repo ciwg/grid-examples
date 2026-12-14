@@ -109,6 +109,25 @@ export async function bootstrapRemoteSession(basePath, participantID, accessToke
   return await response.json();
 }
 
+// consumeBrowserHandoff exchanges only the short-lived opaque value produced
+// by /api/browser-handoffs. It never accepts or forwards a bootstrap secret.
+// Source: DI-sokor.
+export async function consumeBrowserHandoff(basePath, participantID, handoff) {
+  if (!handoff) {
+    return null;
+  }
+  const url = new URL(`${basePath}/browser-handoff`, globalThis.window?.location?.origin || "http://127.0.0.1");
+  const response = await fetch(url.toString(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ handoff, participant_id: participantID }),
+  });
+  if (!response.ok) {
+    throw new Error(`browser handoff failed: ${response.status}`);
+  }
+  return await response.json();
+}
+
 export function bearerHeaders(capability) {
   if (!capability) {
     return {};

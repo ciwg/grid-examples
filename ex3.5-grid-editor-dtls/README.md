@@ -475,6 +475,17 @@ login implementation. The DataTracker-side adapter must remain responsible for
 mapping its authenticated users and permissions to `participant_id` values.
 Source: `DI-gofup`.
 
+### Opening one authorized live document in a browser
+
+For an authorized DataTracker user, use the documented
+[one-time browser-handoff contract](docs/browser-handoff-api.md). DataTracker
+calls Grid Editor server-to-server with `X-Grid-Access-Token`, then redirects
+the user to the returned opaque, single-use handoff URL. The browser never
+receives the long-lived bootstrap credential; its resulting capabilities are
+short-lived and restricted to that user and document. This flow is separate
+from the legacy `access_token` URL path, which a DataTracker integration must
+not use. Source: `DI-sokor`.
+
 ## Scope, topology, admission, and evidence
 
 Ex3 implements four source-derived, repo-local draft profiles. They are not
