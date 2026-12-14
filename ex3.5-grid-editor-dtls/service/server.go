@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -49,6 +50,10 @@ func (server *Server) Handler() http.Handler {
 	mux.HandleFunc("/app.js", server.handleAppJS)
 	mux.HandleFunc("/style.css", server.handleStyleCSS)
 	mux.HandleFunc("/api/meta", server.handleMeta)
+	mux.HandleFunc("/api/document-lifecycle/session", server.handleDocumentLifecycleSession)
+	mux.HandleFunc("/api/documents", server.handleDocuments)
+	mux.HandleFunc("/api/documents/", server.handleDocumentAPI)
+	mux.HandleFunc("/api/snapshots/", server.handleSnapshotAPI)
 	mux.HandleFunc("/api/peer/messages", server.handlePeerMessages)
 	mux.HandleFunc("/api/local/metadata/search", server.handleMetadataSearch)
 	mux.HandleFunc("/api/published/", server.handlePublished)
@@ -96,6 +101,242 @@ func setStaticAssetHeaders(writer http.ResponseWriter) {
 
 func (server *Server) handleMeta(writer http.ResponseWriter, request *http.Request) {
 	writeJSON(writer, http.StatusOK, server.app.Meta())
+}
+
+func (server *Server) handleDocuments(writer http.ResponseWriter, request *http.Request) {
+	switch request.Method {
+	case http.MethodGet:
+		if err := server.requireDocumentLifecycleRead(request); err != nil {
+			http.Error(writer, err.Error(), http.StatusForbidden)
+			return
+		}
+		limit := defaultFeedLimit
+		if raw := request.URL.Query().Get("limit"); raw != "" {
+			if _, err := fmt.Sscanf(raw, "%d", &limit); err != nil || limit < 1 || limit > maxFeedLimit {
+				http.Error(writer, "invalid limit", http.StatusBadRequest)
+				return
+			}
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"documents": server.app.Documents(request.URL.Query().Get("query"), request.URL.Query().Get("tag"), request.URL.Query().Get("collection"), request.URL.Query().Get("include_archived") == "true", limit)})
+	case http.MethodPost:
+		if err := server.requireDocumentLifecycleMutation(request, ""); err != nil {
+			http.Error(writer, err.Error(), http.StatusForbidden)
+			return
+		}
+		request.Body = http.MaxBytesReader(writer, request.Body, maxDocumentImportBytes*2)
+		var payload struct {
+			Title       string   `json:"title"`
+			Format      string   `json:"format"`
+			Content     string   `json:"content"`
+			Description string   `json:"description"`
+			Tags        []string `json:"tags"`
+			Collections []string `json:"collections"`
+		}
+		if err := decodeJSONBody(writer, request, &payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		record, created, err := server.app.CreateDocument(DocumentCreateRequest{Title: payload.Title, Format: payload.Format, Content: []byte(payload.Content), Description: payload.Description, Tags: payload.Tags, Collections: payload.Collections, IdempotencyKey: request.Header.Get("Idempotency-Key")})
+		if err != nil {
+			status := http.StatusBadRequest
+			if strings.Contains(err.Error(), "idempotency key conflicts") {
+				status = http.StatusConflict
+			}
+			http.Error(writer, err.Error(), status)
+			return
+		}
+		status := http.StatusOK
+		if created {
+			status = http.StatusCreated
+		}
+		writeJSON(writer, status, map[string]any{"document_id": record.DocumentID, "title": record.Title, "format": record.Format, "bytes": record.Bytes, "content_sha256": record.ContentSHA256, "editor_url": requestBaseURL(request) + "/?doc=" + url.QueryEscape(record.DocumentID), "created": created})
+	default:
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (server *Server) handleDocumentLifecycleSession(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPost {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	request.Body = http.MaxBytesReader(writer, request.Body, 8*1024)
+	var payload struct {
+		ParticipantID string `json:"participant_id"`
+	}
+	if err := decodeJSONBody(writer, request, &payload); err != nil {
+		http.Error(writer, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := server.requireSessionBootstrap(request); err != nil {
+		http.Error(writer, err.Error(), http.StatusForbidden)
+		return
+	}
+	session, err := server.app.IssueDocumentLifecycleSession(payload.ParticipantID)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(writer, http.StatusOK, session)
+}
+
+func (server *Server) handleDocumentAPI(writer http.ResponseWriter, request *http.Request) {
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(request.URL.Path, "/api/documents/"), "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		http.NotFound(writer, request)
+		return
+	}
+	documentID := parts[0]
+	if len(parts) == 1 {
+		if request.Method != http.MethodGet {
+			http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := server.requireDocumentLifecycleRead(request); err != nil {
+			http.Error(writer, err.Error(), http.StatusForbidden)
+			return
+		}
+		record, found := server.app.Document(documentID)
+		if !found {
+			http.NotFound(writer, request)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"document": record, "editor_url": requestBaseURL(request) + "/?doc=" + url.QueryEscape(documentID)})
+		return
+	}
+	if len(parts) != 2 || parts[1] != "snapshots" {
+		http.NotFound(writer, request)
+		return
+	}
+	switch request.Method {
+	case http.MethodGet:
+		if err := server.requireDocumentLifecycleRead(request); err != nil {
+			http.Error(writer, err.Error(), http.StatusForbidden)
+			return
+		}
+		if _, found := server.app.Document(documentID); !found {
+			http.NotFound(writer, request)
+			return
+		}
+		writeJSON(writer, http.StatusOK, map[string]any{"snapshots": server.app.ReviewSnapshots(documentID)})
+	case http.MethodPost:
+		if err := server.requireDocumentLifecycleMutation(request, documentID); err != nil {
+			http.Error(writer, err.Error(), http.StatusForbidden)
+			return
+		}
+		var payload struct {
+			Label string `json:"label"`
+		}
+		if err := decodeJSONBody(writer, request, &payload); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		snapshot, err := server.app.CreateReviewSnapshot(documentID, payload.Label)
+		if err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(writer, http.StatusCreated, map[string]any{"snapshot": snapshot, "snapshot_url": requestBaseURL(request) + "/api/snapshots/" + url.PathEscape(snapshot.SnapshotID)})
+	default:
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (server *Server) handleSnapshotAPI(writer http.ResponseWriter, request *http.Request) {
+	parts := strings.Split(strings.Trim(strings.TrimPrefix(request.URL.Path, "/api/snapshots/"), "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		http.NotFound(writer, request)
+		return
+	}
+	if err := server.requireDocumentLifecycleRead(request); err != nil {
+		http.Error(writer, err.Error(), http.StatusForbidden)
+		return
+	}
+	snapshot, found := server.app.ReviewSnapshot(parts[0])
+	if !found {
+		http.NotFound(writer, request)
+		return
+	}
+	if len(parts) == 1 {
+		if request.Method != http.MethodGet {
+			http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(writer, http.StatusOK, snapshot)
+		return
+	}
+	if len(parts) != 2 || parts[1] != "export" || request.Method != http.MethodGet {
+		http.NotFound(writer, request)
+		return
+	}
+	format := request.URL.Query().Get("format")
+	contents, err := server.app.ExportReviewSnapshot(snapshot.SnapshotID, format)
+	if err != nil {
+		http.Error(writer, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if format == "html" {
+		writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+	} else {
+		writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	if _, err := writer.Write(contents); err != nil {
+		http.Error(writer, err.Error(), http.StatusInternalServerError)
+	}
+}
+
+// requireDocumentLifecycleMutation preserves the existing loopback automation
+// boundary while allowing DataTracker-authorized actors to use short-lived,
+// participant-bound lifecycle capabilities. Source: DI-gofup.
+func (server *Server) requireDocumentLifecycleMutation(request *http.Request, documentID string) error {
+	if requestIsLoopback(request) {
+		return nil
+	}
+	participantID := request.Header.Get("X-Grid-Participant-ID")
+	if err := validateParticipantID(participantID); err != nil {
+		return server.recordDocumentLifecycleAdmissionError(err)
+	}
+	token := bearerToken(request)
+	if token == "" {
+		return server.recordDocumentLifecycleAdmissionError(fmt.Errorf("remote document lifecycle mutation requires a bearer capability"))
+	}
+	expectedDocumentID, expectedAction := documentLifecycleCapabilityID, "create"
+	if documentID != "" {
+		expectedDocumentID, expectedAction = "*", "snapshot"
+	}
+	if _, err := server.verifyMutationCapability(token, participantID, expectedDocumentID, server.app.metadataPCID.String(), expectedAction); err != nil {
+		return server.recordDocumentLifecycleAdmissionError(err)
+	}
+	return nil
+}
+
+func (server *Server) recordDocumentLifecycleAdmissionError(cause error) error {
+	err := fmt.Errorf("remote document lifecycle mutation denied: %w", cause)
+	if diagnosticErr := server.app.RecordAdmissionDiagnostic("http", err.Error()); diagnosticErr != nil {
+		return fmt.Errorf("%w (record admission diagnostic: %v)", err, diagnosticErr)
+	}
+	return err
+}
+
+// requireDocumentLifecycleRead applies the same participant-bound capability
+// boundary to generic discovery and immutable export as to lifecycle writes.
+// Source: DI-gofup.
+func (server *Server) requireDocumentLifecycleRead(request *http.Request) error {
+	if requestIsLoopback(request) {
+		return nil
+	}
+	participantID := request.Header.Get("X-Grid-Participant-ID")
+	if err := validateParticipantID(participantID); err != nil {
+		return server.recordDocumentLifecycleAdmissionError(err)
+	}
+	token := bearerToken(request)
+	if token == "" {
+		return server.recordDocumentLifecycleAdmissionError(fmt.Errorf("remote document lifecycle read requires a bearer capability"))
+	}
+	if _, err := server.verifyMutationCapability(token, participantID, "*", server.app.metadataPCID.String(), "read"); err != nil {
+		return server.recordDocumentLifecycleAdmissionError(err)
+	}
+	return nil
 }
 
 func (server *Server) handlePeerMessages(writer http.ResponseWriter, request *http.Request) {
@@ -570,13 +811,28 @@ func (server *Server) requireMutationAccess(request *http.Request, participantID
 		}
 		return err
 	}
-	if _, err := verifyMutationCapability(token, participantID, documentID, protocolCID, "mutate", time.Now().UTC()); err != nil {
+	if _, err := server.verifyMutationCapability(token, participantID, documentID, protocolCID, "mutate"); err != nil {
 		if diagnosticErr := server.app.RecordAdmissionDiagnostic("http", err.Error()); diagnosticErr != nil {
 			return fmt.Errorf("%w (record admission diagnostic: %v)", err, diagnosticErr)
 		}
 		return err
 	}
 	return nil
+}
+
+// verifyMutationCapability accepts only capabilities minted by this relay.
+// Verifying a signature alone is insufficient because an unrelated key holder
+// could otherwise mint a self-consistent but unauthorized capability. Source:
+// DI-povip.
+func (server *Server) verifyMutationCapability(token, participantID, documentID, protocolCID, action string) (mutationCapabilityClaims, error) {
+	claims, err := verifyMutationCapability(token, participantID, documentID, protocolCID, action, time.Now().UTC())
+	if err != nil {
+		return mutationCapabilityClaims{}, err
+	}
+	if claims.Issuer != server.app.identity.KeyID() {
+		return mutationCapabilityClaims{}, fmt.Errorf("capability issuer is not this relay")
+	}
+	return claims, nil
 }
 
 func (server *Server) requireSessionBootstrap(request *http.Request) error {

@@ -77,6 +77,44 @@ Current persistence shape:
 - recent timestamps and duplicate/new-doc workflow are currently maintained
   in browser-local registry state
 
+### DataTracker meeting-document lifecycle
+
+Features:
+- import Markdown or plain-text minutes through the generic document API/CLI
+- create one normal editable shared document from the imported source
+- open that document in the same browser or Neovim editor used for all live
+  collaboration
+- deliberately freeze an immutable reviewed snapshot and export it later
+
+PromiseGrid enablement:
+- the imported text becomes the initial valid Automerge replica and signed
+  `live-document` change; it is not a special meeting-minutes file type
+- the initial document and its metadata use the existing signed node paths and
+  can traverse between independent nodes over direct DTLS/UDP
+- a review snapshot is stored as exact text/replica CAS evidence without
+  emitting a `publish-document` exchange
+- remote lifecycle mutations require a short-lived, participant-bound
+  capability after the integrating DataTracker has made its own authorization
+  decision
+- remote document discovery and immutable snapshot export require the same
+  short-lived capability model; they are not unauthenticated lookup routes
+
+Current persistence shape:
+- documents, import idempotency records, live snapshots, and review-snapshot
+  metadata are durable under the node data root
+- snapshot text and replica bytes are CAS-backed
+- a snapshot remains immutable when participants continue editing its live
+  document
+- no lifecycle action automatically emails, announces, publishes, or shares a
+  document externally
+
+Current boundary:
+- this repo provides the generic API, CLI, and capability boundary; a
+  DataTracker-side adapter remains responsible for its own user/session/role
+  checks and for mapping an authorized user to `participant_id`
+- imports currently accept Markdown and UTF-8 plain text, not HTML or Word
+  conversion. Source: `DI-gofup`.
+
 ### You
 
 Features:

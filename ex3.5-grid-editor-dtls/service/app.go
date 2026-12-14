@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -84,6 +86,8 @@ type App struct {
 	cas                  *cas.Store
 	observations         *store.ObservationLog
 	admissionDiagnostics *store.AdmissionDiagnosticLog
+	documentLifecycle    *documentLifecycleStore
+	documentInitializer  DocumentInitializer
 	documentPCID         cid.Cid
 	awarenessPCID        cid.Cid
 	metadataPCID         cid.Cid
@@ -91,6 +95,7 @@ type App struct {
 	restorePCID          cid.Cid
 
 	mu                 sync.Mutex
+	documentCreateMu   sync.Mutex
 	maxLamport         uint64
 	seen               map[string]struct{}
 	presence           map[string]awareness.Index
@@ -149,6 +154,13 @@ func NewApp(dataRoot string, options ...AppOptions) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open admission diagnostics: %w", err)
 	}
+	documentLifecycle, err := openDocumentLifecycleStore(filepath.Join(dataRoot, documentLifecycleFileName))
+	if err != nil {
+		return nil, fmt.Errorf("open document lifecycle: %w", err)
+	}
+	if option.DocumentInitializer == nil {
+		option.DocumentInitializer = NewNodeDocumentInitializer("node", filepath.Join("cmd", "grid-nvim-sidecar", "src", "document-initializer.mjs"))
+	}
 	app := &App{
 		dataRoot:             dataRoot,
 		identity:             identityValue,
@@ -157,6 +169,8 @@ func NewApp(dataRoot string, options ...AppOptions) (*App, error) {
 		cas:                  casValue,
 		observations:         observations,
 		admissionDiagnostics: admissionDiagnostics,
+		documentLifecycle:    documentLifecycle,
+		documentInitializer:  option.DocumentInitializer,
 		documentPCID:         documentPCID,
 		awarenessPCID:        awarenessPCID,
 		metadataPCID:         metadataPCID,
@@ -165,7 +179,7 @@ func NewApp(dataRoot string, options ...AppOptions) (*App, error) {
 		seen:                 map[string]struct{}{},
 		presence:             map[string]awareness.Index{},
 		syncFeeds:            map[string][]crdt.SyncRecord{},
-		syncSnapshots:        map[string]DocumentSnapshot{},
+		syncSnapshots:        documentLifecycle.liveSnapshots(),
 		metadata:             map[string]metadata.Record{},
 		published:            map[string][]publish.Record{},
 		publishByCID:         map[string]publish.Record{},
@@ -246,10 +260,14 @@ func (app *App) PostSync(documentID string, participantID string, recipientID st
 		return crdt.SyncRecord{}, err
 	}
 	if replicaBase64 != "" {
-		app.syncSnapshots[documentID] = DocumentSnapshot{
+		snapshot := DocumentSnapshot{
 			TextBase64:    textBase64,
 			ReplicaBase64: replicaBase64,
 			Offset:        record.Offset + 1,
+		}
+		app.syncSnapshots[documentID] = snapshot
+		if err := app.documentLifecycle.saveLiveSnapshot(documentID, snapshot); err != nil {
+			return crdt.SyncRecord{}, fmt.Errorf("persist document snapshot: %w", err)
 		}
 	}
 	return record, nil
@@ -271,10 +289,14 @@ func (app *App) UpdateSyncSnapshot(documentID string, textBase64 string, replica
 	// for old histories that predate inline snapshot posts, so later browsers do
 	// not have to replay the full change log before they can render the current
 	// shared document. Source: DI-ramuv; DI-lumek; DI-gafit
-	app.syncSnapshots[documentID] = DocumentSnapshot{
+	snapshot := DocumentSnapshot{
 		TextBase64:    textBase64,
 		ReplicaBase64: replicaBase64,
 		Offset:        app.log.NextOffset(),
+	}
+	app.syncSnapshots[documentID] = snapshot
+	if err := app.documentLifecycle.saveLiveSnapshot(documentID, snapshot); err != nil {
+		return fmt.Errorf("persist document snapshot: %w", err)
 	}
 	return nil
 }
@@ -598,6 +620,167 @@ func (app *App) Metadata(documentID string) metadata.Record {
 	app.mu.Lock()
 	defer app.mu.Unlock()
 	return cloneMetadataRecord(app.metadata[documentID], documentID)
+}
+
+// CreateDocument turns supplied Markdown or text into an ordinary signed live
+// document. Import is not publication: it creates a normal editable document
+// with generic metadata and a valid Automerge replica. Source: DI-gofup.
+func (app *App) CreateDocument(request DocumentCreateRequest) (DocumentRecord, bool, error) {
+	if err := validateDocumentCreateRequest(request); err != nil {
+		return DocumentRecord{}, false, err
+	}
+	// Intent: Serialize document creation so an idempotent retry that arrives
+	// concurrently cannot leave an extra live document behind before the first
+	// request records its durable idempotency result. Source: DI-gofup.
+	app.documentCreateMu.Lock()
+	defer app.documentCreateMu.Unlock()
+	requestHash, err := documentRequestHash(request)
+	if err != nil {
+		return DocumentRecord{}, false, err
+	}
+	if request.IdempotencyKey != "" {
+		app.documentLifecycle.mu.Lock()
+		existing, found := app.documentLifecycle.state.IdempotencyKeys[request.IdempotencyKey]
+		if found {
+			record, exists := app.documentLifecycle.state.Documents[existing.DocumentID]
+			app.documentLifecycle.mu.Unlock()
+			if existing.RequestSHA256 != requestHash {
+				return DocumentRecord{}, false, fmt.Errorf("idempotency key conflicts with an earlier document create")
+			}
+			if !exists {
+				return DocumentRecord{}, false, fmt.Errorf("idempotency record has no document")
+			}
+			return cloneDocumentRecord(record), false, nil
+		}
+		app.documentLifecycle.mu.Unlock()
+	}
+	initialized, err := app.documentInitializer.Initialize(request.Content)
+	if err != nil {
+		return DocumentRecord{}, false, fmt.Errorf("initialize collaborative document: %w", err)
+	}
+	documentID, err := nextLifecycleID("document")
+	if err != nil {
+		return DocumentRecord{}, false, err
+	}
+	if _, err := app.PostSync(documentID, "document-service", "", initialized.ChangeBase64, "api", base64.StdEncoding.EncodeToString(request.Content), initialized.ReplicaBase64); err != nil {
+		return DocumentRecord{}, false, fmt.Errorf("persist initial document change: %w", err)
+	}
+	if err := app.UpdateSyncSnapshot(documentID, base64.StdEncoding.EncodeToString(request.Content), initialized.ReplicaBase64); err != nil {
+		return DocumentRecord{}, false, fmt.Errorf("persist initial document replica: %w", err)
+	}
+	if _, err := app.UpdateMetadata(documentID, "document-service", request.Title, request.Description, "", request.Tags, request.Collections, false, false, "api"); err != nil {
+		return DocumentRecord{}, false, fmt.Errorf("persist document metadata: %w", err)
+	}
+	digest := sha256.Sum256(request.Content)
+	record := DocumentRecord{
+		DocumentID: documentID, Title: request.Title, Format: request.Format,
+		Description: request.Description, Tags: append([]string(nil), request.Tags...), Collections: append([]string(nil), request.Collections...),
+		Bytes: len(request.Content), ContentSHA256: hex.EncodeToString(digest[:]), CreatedAt: nowLifecycle(),
+	}
+	app.documentLifecycle.mu.Lock()
+	defer app.documentLifecycle.mu.Unlock()
+	if request.IdempotencyKey != "" {
+		if existing, found := app.documentLifecycle.state.IdempotencyKeys[request.IdempotencyKey]; found {
+			if existing.RequestSHA256 != requestHash {
+				return DocumentRecord{}, false, fmt.Errorf("idempotency key conflicts with an earlier document create")
+			}
+			if previous, exists := app.documentLifecycle.state.Documents[existing.DocumentID]; exists {
+				return cloneDocumentRecord(previous), false, nil
+			}
+		}
+		app.documentLifecycle.state.IdempotencyKeys[request.IdempotencyKey] = idempotentDocumentCreate{RequestSHA256: requestHash, DocumentID: documentID}
+	}
+	app.documentLifecycle.state.Documents[documentID] = record
+	if err := app.documentLifecycle.saveLocked(); err != nil {
+		return DocumentRecord{}, false, err
+	}
+	return cloneDocumentRecord(record), true, nil
+}
+
+func (app *App) Document(documentID string) (DocumentRecord, bool) {
+	return app.documentLifecycle.document(documentID)
+}
+
+func (app *App) Documents(query, tag, collection string, includeArchived bool, limit int) []DocumentRecord {
+	records := app.documentLifecycle.list(query, tag, collection, includeArchived, func(documentID string) bool { return app.Metadata(documentID).Archived })
+	if limit > 0 && len(records) > limit {
+		return records[:limit]
+	}
+	return records
+}
+
+// CreateReviewSnapshot freezes the current durable replica without changing
+// the live document or creating a published exchange. Source: DI-gofup.
+func (app *App) CreateReviewSnapshot(documentID string, label string) (ReviewSnapshot, error) {
+	if _, found := app.Document(documentID); !found {
+		return ReviewSnapshot{}, fmt.Errorf("document not found")
+	}
+	if strings.TrimSpace(label) == "" {
+		return ReviewSnapshot{}, fmt.Errorf("snapshot label is required")
+	}
+	if len(label) > maxMetadataTitleLen {
+		return ReviewSnapshot{}, fmt.Errorf("snapshot label too long")
+	}
+	state := app.State(documentID)
+	if !state.SnapshotPresent {
+		return ReviewSnapshot{}, fmt.Errorf("document has no durable collaborative snapshot")
+	}
+	textBytes, err := base64.StdEncoding.DecodeString(state.TextBase64)
+	if err != nil {
+		return ReviewSnapshot{}, fmt.Errorf("decode snapshot text: %w", err)
+	}
+	replicaBytes, err := base64.StdEncoding.DecodeString(state.ReplicaBase64)
+	if err != nil {
+		return ReviewSnapshot{}, fmt.Errorf("decode snapshot replica: %w", err)
+	}
+	textCID, err := app.cas.Put(textBytes)
+	if err != nil {
+		return ReviewSnapshot{}, fmt.Errorf("persist review text: %w", err)
+	}
+	replicaCID, err := app.cas.Put(replicaBytes)
+	if err != nil {
+		return ReviewSnapshot{}, fmt.Errorf("persist review replica: %w", err)
+	}
+	snapshotID, err := nextLifecycleID("snapshot")
+	if err != nil {
+		return ReviewSnapshot{}, err
+	}
+	digest := sha256.Sum256(textBytes)
+	snapshot := ReviewSnapshot{SnapshotID: snapshotID, DocumentID: documentID, Label: label, CreatedAt: nowLifecycle(), Bytes: len(textBytes), ContentSHA256: hex.EncodeToString(digest[:]), TextCID: textCID, ReplicaCID: replicaCID}
+	app.documentLifecycle.mu.Lock()
+	defer app.documentLifecycle.mu.Unlock()
+	app.documentLifecycle.state.Snapshots[snapshotID] = snapshot
+	app.documentLifecycle.state.SnapshotOrder[documentID] = append(app.documentLifecycle.state.SnapshotOrder[documentID], snapshotID)
+	if err := app.documentLifecycle.saveLocked(); err != nil {
+		return ReviewSnapshot{}, err
+	}
+	return snapshot, nil
+}
+
+func (app *App) ReviewSnapshot(snapshotID string) (ReviewSnapshot, bool) {
+	return app.documentLifecycle.snapshot(snapshotID)
+}
+func (app *App) ReviewSnapshots(documentID string) []ReviewSnapshot {
+	return app.documentLifecycle.snapshots(documentID)
+}
+
+func (app *App) ExportReviewSnapshot(snapshotID string, format string) ([]byte, error) {
+	snapshot, found := app.ReviewSnapshot(snapshotID)
+	if !found {
+		return nil, fmt.Errorf("snapshot not found")
+	}
+	text, err := app.cas.Get(snapshot.TextCID)
+	if err != nil {
+		return nil, fmt.Errorf("read snapshot text: %w", err)
+	}
+	switch format {
+	case "markdown", "text":
+		return text, nil
+	case "html":
+		return deterministicHTML(text), nil
+	default:
+		return nil, fmt.Errorf("format must be markdown, text, or html")
+	}
 }
 
 func (app *App) SearchMetadata(query string, includeArchived bool) []metadata.Record {

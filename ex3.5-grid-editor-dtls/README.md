@@ -230,8 +230,12 @@ For one decentralized node plus browser flow:
 
 Optional tools:
 
-- Node and npm, only if you want to rebuild or test the browser bundle under
-  `web/`
+- Node and npm, required for Neovim and for the scriptable document
+  create/import path: the existing sidecar Automerge implementation initializes
+  a valid collaborative replica from supplied Markdown/text. Run
+  `cd cmd/grid-nvim-sidecar && npm install` before using those paths.
+- Node and npm are also needed if you want to rebuild or test the browser
+  bundle under `web/`
 - Neovim, only if you want to run the Neovim embodiment
 - Docker plus either `docker compose` or `docker-compose`, only if you want the
   two-relay simulation
@@ -407,6 +411,69 @@ Start Bob's separate node with the invitation supplied by Alice:
 go run ./cmd/grid-relay --listen 127.0.0.1:7027 --data-root .grid-editor-dtls/bob \
   --dtls-peer '<Alice invitation>'
 ```
+
+## DataTracker meeting-document lifecycle
+
+Grid Editor exposes a generic, scriptable lifecycle for a DataTracker meeting
+document. The intended product model is deliberately simple:
+
+1. import old minutes as Markdown or plain text;
+2. create one normal, immediately editable shared document;
+3. let authorized participants edit the live document in the browser or
+   Neovim; and
+4. deliberately freeze a reviewed snapshot when a stable export is needed.
+
+Creating a document is **not** `publish-document`, an announcement, an email,
+or an external share action. A review snapshot is immutable: later live edits
+do not alter its stored text or replica. Source: `DI-gofup`.
+
+The current script interface uses Markdown as the natural minutes format. It
+preserves the input bytes as the initial editable Automerge document; it does
+not rewrite the source file. HTML and Word conversion are intentionally
+outside this generic API.
+
+```bash
+# Import an existing Markdown file as a normal live document.
+go run ./cmd/grid-editor document import \
+  --input old-minutes.md --title 'WG minutes — 2026-12-13' --json
+
+# Open the returned editor_url in the normal browser editor.
+go run ./cmd/grid-editor document open --id DOCUMENT_ID --browser
+
+# Freeze a reviewed version later. It is not a publish operation.
+go run ./cmd/grid-editor document snapshot create \
+  --id DOCUMENT_ID --label 'Reviewed for archive' --json
+
+# Export the returned snapshot ID or snapshot_url without changing live state.
+go run ./cmd/grid-editor document export \
+  --snapshot SNAPSHOT_ID --format markdown --output reviewed-minutes.md
+```
+
+The HTTP API is `POST /api/documents`, `GET /api/documents`,
+`GET /api/documents/{id}`, `POST /api/documents/{id}/snapshots`, and
+`GET /api/snapshots/{id}/export?format=markdown|text|html`. `Idempotency-Key`
+makes an import retry safe. The API accepts only `markdown` and `text` input;
+an import is bounded to 512 KiB so its initial signed Automerge change remains
+within the live-document envelope limit. Source: `DI-gofup`.
+
+### DataTracker authorization boundary
+
+The relay does not decide who is a DataTracker editor. A DataTracker
+integration first performs its ordinary authorization check, then requests a
+short-lived lifecycle session from `POST /api/document-lifecycle/session` with
+the relay's protected bootstrap credential and its `participant_id`. The relay
+returns participant-bound `document_create`, `snapshot`, and `document_read`
+capabilities. The integration supplies the chosen capability as
+`Authorization: Bearer ...` and the same actor as `X-Grid-Participant-ID` to
+the corresponding lifecycle request. `document_read` is required for remote
+discovery and immutable export; loopback automation remains zero-config. The
+bootstrap credential is used only to mint the session; it is rejected by the
+document-create, snapshot, discovery, and export endpoints themselves.
+
+This example provides the relay API and capability boundary, not a DataTracker
+login implementation. The DataTracker-side adapter must remain responsible for
+mapping its authenticated users and permissions to `participant_id` values.
+Source: `DI-gofup`.
 
 ## Scope, topology, admission, and evidence
 

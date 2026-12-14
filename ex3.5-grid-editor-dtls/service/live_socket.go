@@ -334,7 +334,7 @@ func (server *Server) authorizeSocket(socket *websocketConn, documentID string, 
 		}
 		return "", fmt.Errorf("remote websocket auth required")
 	}
-	claims, err := verifyMutationCapability(auth.Capability, "", documentID, protocolCID, "mutate", time.Now().UTC())
+	claims, err := server.verifyMutationCapability(auth.Capability, "", documentID, protocolCID, "mutate")
 	if err != nil {
 		if diagnosticErr := server.app.RecordAdmissionDiagnostic("websocket", err.Error()); diagnosticErr != nil {
 			return "", fmt.Errorf("record admission diagnostic: %w", diagnosticErr)

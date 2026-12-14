@@ -113,6 +113,46 @@ Run the exact browser/direct-node acceptance group with:
 go test ./service -run 'TestHeadlessBrowser(EditorsConvergeThroughDirectDTLS|AndNeovimConvergeThroughDirectDTLS|DirectDTLSRetriesAfterReceiverRestart)' -count=1
 ```
 
+### Scriptable meeting-document lifecycle
+
+`service.TestDocumentCreatePersistsEditableReplicaAndReviewSnapshot` proves a
+Markdown import creates an ordinary durable Automerge replica, retries safely
+with an idempotency key, survives node restart, and retains an immutable review
+snapshot after the live document changes. It also proves snapshot export is
+the original reviewed text, not a publication or replacement of the live
+document. `service.TestDocumentLifecycleRemoteCapabilityCreatesAndSnapshots`
+proves a remote DataTracker-authorized actor must first obtain a short-lived
+capability and can then create a document, freeze a snapshot, discover the
+document, and export the snapshot. An unauthenticated remote caller is
+rejected without creating a document or snapshot.
+
+`service.TestHeadlessBrowserOpensImportedDocumentFromFreshProfile` creates an
+import through the lifecycle API and opens it in a real clean Chrome profile.
+`service.TestHeadlessBrowserEditsImportedDocumentAfterReviewSnapshot` freezes
+the imported document, edits it through that Chrome editor, and proves the
+reviewed snapshot still exports the original text.
+`service.TestHeadlessBrowserOpensImportedDocumentAfterDirectDTLSDelivery` and
+`service.TestNeovimSidecarOpensImportedDocumentAfterDirectDTLSDelivery` create
+the import on node A, deliver its initial signed change only over direct
+DTLS/UDP to node B, then require a fresh browser and the real Neovim sidecar
+on node B to read the exact Markdown source. The browser/direct-DTLS test
+then edits from node B after node A freezes a reviewed snapshot and verifies
+the snapshot still exports the original Markdown.
+
+Run the focused lifecycle proof with:
+
+```bash
+go test ./service -run 'Test(Document(CreatePersistsEditableReplicaAndReviewSnapshot|HTTPCreateAndSnapshotExport|LifecycleRemoteCapabilityCreatesAndSnapshots)|HeadlessBrowser(EditsImportedDocumentAfterReviewSnapshot|OpensImportedDocument(FromFreshProfile|AfterDirectDTLSDelivery))|NeovimSidecarOpensImportedDocumentAfterDirectDTLSDelivery)' -count=1
+go test ./cmd/grid-editor -count=1
+```
+
+The command tests prove `.md` source-format selection, source preservation,
+stdin create with one-JSON-object stdout, explicit format requirements for
+extensionless input, snapshot-ID/URL export construction, atomic export
+output, content-only stdout export, and dry-run validation without an HTTP
+mutation. They do not claim HTML or Word import conversion support. Source:
+`DI-gofup`.
+
 Run `make dtls-docker-proof` (or `scripts/test-two-host-dtls.sh docker`) to automate a reproducible,
 internal-Docker-network proof with two separate node containers, independent
 data roots, and direct DTLS/UDP as their only inter-node route. This is a

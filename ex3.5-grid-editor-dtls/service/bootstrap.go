@@ -6,9 +6,11 @@ import (
 )
 
 const mutationCapabilityTTL = 30 * time.Minute
+const documentLifecycleCapabilityID = "document-lifecycle"
 
 type AppOptions struct {
-	RemoteAccessToken string
+	RemoteAccessToken   string
+	DocumentInitializer DocumentInitializer
 }
 
 type RemoteSession struct {
@@ -69,6 +71,41 @@ func (app *App) IssueRemoteSession(documentID string, participantID string) (Rem
 			"metadata":  metadataToken,
 			"publish":   publishToken,
 			"restore":   restoreToken,
+		},
+	}, nil
+}
+
+// IssueDocumentLifecycleSession issues the narrow short-lived capabilities a
+// Datatracker-authorized caller needs to create live documents and freeze
+// review snapshots. The bootstrap secret is used only to obtain these tokens;
+// it is never accepted by the steady-state lifecycle endpoints. Source: DI-gofup.
+func (app *App) IssueDocumentLifecycleSession(participantID string) (RemoteSession, error) {
+	if !app.RemoteAccessEnabled() {
+		return RemoteSession{}, fmt.Errorf("remote mutation bootstrap is disabled")
+	}
+	if err := validateParticipantID(participantID); err != nil {
+		return RemoteSession{}, err
+	}
+	createToken, claims, err := issueMutationCapability(app.identity, participantID, documentLifecycleCapabilityID, app.metadataPCID.String(), "create", mutationCapabilityTTL)
+	if err != nil {
+		return RemoteSession{}, err
+	}
+	snapshotToken, _, err := issueMutationCapability(app.identity, participantID, "*", app.metadataPCID.String(), "snapshot", mutationCapabilityTTL)
+	if err != nil {
+		return RemoteSession{}, err
+	}
+	readToken, _, err := issueMutationCapability(app.identity, participantID, "*", app.metadataPCID.String(), "read", mutationCapabilityTTL)
+	if err != nil {
+		return RemoteSession{}, err
+	}
+	return RemoteSession{
+		DocumentID:    documentLifecycleCapabilityID,
+		ParticipantID: participantID,
+		ExpiresAt:     claims.ExpiresAt.UTC().Format(time.RFC3339),
+		Capabilities: map[string]string{
+			"document_create": createToken,
+			"snapshot":        snapshotToken,
+			"document_read":   readToken,
 		},
 	}, nil
 }

@@ -72,7 +72,7 @@ func (server *Server) handleWebRTCOffer(writer http.ResponseWriter, request *htt
 			http.Error(writer, err.Error(), http.StatusForbidden)
 			return
 		}
-		claims, err := verifyMutationCapability(token, "", documentID, protocolCID, "mutate", time.Now().UTC())
+		claims, err := server.verifyMutationCapability(token, "", documentID, protocolCID, "mutate")
 		if err != nil {
 			if diagnosticErr := server.app.RecordAdmissionDiagnostic("webrtc", err.Error()); diagnosticErr != nil {
 				err = fmt.Errorf("%w (record admission diagnostic: %v)", err, diagnosticErr)

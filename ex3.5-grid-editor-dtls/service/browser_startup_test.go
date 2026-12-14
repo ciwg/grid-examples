@@ -78,6 +78,158 @@ func TestHeadlessBrowserEditorEditPersistsDocument(t *testing.T) {
 	}
 }
 
+func TestHeadlessBrowserOpensImportedDocumentFromFreshProfile(t *testing.T) {
+	chromePath, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("google-chrome not available")
+	}
+	app := newLifecycleApp(t, t.TempDir())
+	minutes := []byte("# Imported meeting minutes\n\n- collaborative update\n")
+	document, created, err := app.CreateDocument(service.DocumentCreateRequest{Title: "Imported meeting minutes", Format: "markdown", Content: minutes})
+	if err != nil || !created {
+		t.Fatalf("create imported document created=%t err=%v", created, err)
+	}
+	server := httptest.NewServer(service.NewServer(app).Handler())
+	defer server.Close()
+	snapshot := runHeadlessBrowserSnapshot(t, chromePath, server.URL, document.DocumentID)
+	if snapshot.EditorText != string(minutes) {
+		t.Fatalf("fresh browser imported text = %q, want %q\n%s", snapshot.EditorText, minutes, snapshot.HTML)
+	}
+}
+
+func TestHeadlessBrowserEditsImportedDocumentAfterReviewSnapshot(t *testing.T) {
+	chromePath, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("google-chrome not available")
+	}
+	app := newLifecycleApp(t, t.TempDir())
+	minutes := []byte("# Imported meeting minutes\n\n- original reviewed text\n")
+	document, created, err := app.CreateDocument(service.DocumentCreateRequest{Title: "Imported meeting minutes", Format: "markdown", Content: minutes})
+	if err != nil || !created {
+		t.Fatalf("create imported document created=%t err=%v", created, err)
+	}
+	review, err := app.CreateReviewSnapshot(document.DocumentID, "Reviewed minutes")
+	if err != nil {
+		t.Fatalf("create review snapshot: %v", err)
+	}
+	updated := "# Imported meeting minutes\n\n- later live browser edit\n"
+	server := newBrowserProbeServer(t, app, browserProbeOptions{editorText: updated, participantID: "browser-editor", displayName: "Browser Editor", color: "#1d6fd6"})
+	defer server.Close()
+	snapshot := runHeadlessBrowserSnapshot(t, chromePath, server.URL, document.DocumentID)
+	assertBrowserSnapshot(t, snapshot, updated, "Browser Editor", "#1d6fd6")
+	waitForPersistedBrowserText(t, app, document.DocumentID, updated)
+	exported, err := app.ExportReviewSnapshot(review.SnapshotID, "markdown")
+	if err != nil {
+		t.Fatalf("export reviewed snapshot: %v", err)
+	}
+	if string(exported) != string(minutes) {
+		t.Fatalf("reviewed snapshot changed after browser edit: %q, want %q", exported, minutes)
+	}
+}
+
+func TestHeadlessBrowserOpensImportedDocumentAfterDirectDTLSDelivery(t *testing.T) {
+	chromePath, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("google-chrome not available")
+	}
+	rootA := filepath.Join(t.TempDir(), "node-a")
+	rootB := filepath.Join(t.TempDir(), "node-b")
+	identityA, err := transport.LoadOrCreateDTLSIdentity(filepath.Join(rootA, "dtls", "certificate.pem"), filepath.Join(rootA, "dtls", "private-key.pem"))
+	if err != nil {
+		t.Fatalf("load node a identity: %v", err)
+	}
+	identityB, err := transport.LoadOrCreateDTLSIdentity(filepath.Join(rootB, "dtls", "certificate.pem"), filepath.Join(rootB, "dtls", "private-key.pem"))
+	if err != nil {
+		t.Fatalf("load node b identity: %v", err)
+	}
+	appA := newLifecycleApp(t, rootA)
+	appB := newLifecycleApp(t, rootB)
+	endpointA := freeUDPAddress(t)
+	endpointB := freeUDPAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := appB.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: endpointB, Peers: []service.DTLSPeerInvite{{Endpoint: endpointA, CertificateBase64: base64.StdEncoding.EncodeToString(identityA.DER), CertificateFingerprint: identityA.Fingerprint}}}); err != nil {
+		t.Fatalf("start node b direct DTLS: %v", err)
+	}
+	if _, err := appA.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: endpointA, Peers: []service.DTLSPeerInvite{{Endpoint: endpointB, CertificateBase64: base64.StdEncoding.EncodeToString(identityB.DER), CertificateFingerprint: identityB.Fingerprint}}}); err != nil {
+		t.Fatalf("start node a direct DTLS: %v", err)
+	}
+	minutes := []byte("# Imported meeting minutes\n\n- delivered through direct DTLS\n")
+	document, created, err := appA.CreateDocument(service.DocumentCreateRequest{Title: "Imported meeting minutes", Format: "markdown", Content: minutes})
+	if err != nil || !created {
+		t.Fatalf("create imported document created=%t err=%v", created, err)
+	}
+	review, err := appA.CreateReviewSnapshot(document.DocumentID, "Reviewed before collaboration")
+	if err != nil {
+		t.Fatalf("create review snapshot: %v", err)
+	}
+	waitForBrowserSyncMessageCount(t, appB, document.DocumentID, 1)
+	serverB := httptest.NewServer(service.NewServer(appB).Handler())
+	defer serverB.Close()
+	snapshot := runHeadlessBrowserSnapshot(t, chromePath, serverB.URL, document.DocumentID)
+	if snapshot.EditorText != string(minutes) {
+		t.Fatalf("receiving browser imported text = %q, want %q\n%s", snapshot.EditorText, minutes, snapshot.HTML)
+	}
+	updated := "# Imported meeting minutes\n\n- node B edited after review\n"
+	serverBEdit := newBrowserProbeServer(t, appB, browserProbeOptions{editorText: updated, participantID: "browser-b", displayName: "Browser B", color: "#d66f1d"})
+	defer serverBEdit.Close()
+	updatedSnapshot := runHeadlessBrowserSnapshot(t, chromePath, serverBEdit.URL, document.DocumentID)
+	assertBrowserSnapshot(t, updatedSnapshot, updated, "Browser B", "#d66f1d")
+	waitForBrowserSyncMessageCount(t, appA, document.DocumentID, 2)
+	exported, err := appA.ExportReviewSnapshot(review.SnapshotID, "markdown")
+	if err != nil {
+		t.Fatalf("export review snapshot: %v", err)
+	}
+	if string(exported) != string(minutes) {
+		t.Fatalf("direct-DTLS edit changed reviewed snapshot: %q, want %q", exported, minutes)
+	}
+}
+
+func TestNeovimSidecarOpensImportedDocumentAfterDirectDTLSDelivery(t *testing.T) {
+	rootA := filepath.Join(t.TempDir(), "node-a")
+	rootB := filepath.Join(t.TempDir(), "node-b")
+	identityA, err := transport.LoadOrCreateDTLSIdentity(filepath.Join(rootA, "dtls", "certificate.pem"), filepath.Join(rootA, "dtls", "private-key.pem"))
+	if err != nil {
+		t.Fatalf("load node a identity: %v", err)
+	}
+	identityB, err := transport.LoadOrCreateDTLSIdentity(filepath.Join(rootB, "dtls", "certificate.pem"), filepath.Join(rootB, "dtls", "private-key.pem"))
+	if err != nil {
+		t.Fatalf("load node b identity: %v", err)
+	}
+	appA := newLifecycleApp(t, rootA)
+	appB := newLifecycleApp(t, rootB)
+	endpointA := freeUDPAddress(t)
+	endpointB := freeUDPAddress(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, err := appB.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: endpointB, Peers: []service.DTLSPeerInvite{{Endpoint: endpointA, CertificateBase64: base64.StdEncoding.EncodeToString(identityA.DER), CertificateFingerprint: identityA.Fingerprint}}}); err != nil {
+		t.Fatalf("start node b direct DTLS: %v", err)
+	}
+	if _, err := appA.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: endpointA, Peers: []service.DTLSPeerInvite{{Endpoint: endpointB, CertificateBase64: base64.StdEncoding.EncodeToString(identityB.DER), CertificateFingerprint: identityB.Fingerprint}}}); err != nil {
+		t.Fatalf("start node a direct DTLS: %v", err)
+	}
+	minutes := []byte("# Imported meeting minutes\n\n- opened by Neovim after direct DTLS delivery\n")
+	document, created, err := appA.CreateDocument(service.DocumentCreateRequest{Title: "Imported meeting minutes", Format: "markdown", Content: minutes})
+	if err != nil || !created {
+		t.Fatalf("create imported document created=%t err=%v", created, err)
+	}
+	waitForBrowserSyncMessageCount(t, appB, document.DocumentID, 1)
+	serverB := httptest.NewServer(service.NewServer(appB).Handler())
+	defer serverB.Close()
+	repo := repoRoot(t)
+	sidecar := startJSONProcess(t, repo, "node", filepath.Join(repo, "cmd", "grid-nvim-sidecar", "helper.bundle.cjs"), "--relay", serverB.URL)
+	defer sidecar.Close()
+	sidecar.WaitForType(t, "info")
+	sidecar.Send(t, map[string]any{"type": "connect", "relay_url": serverB.URL, "participant_id": "nvim-b", "display_name": "Neovim B", "color": "#d66f1d"})
+	sidecar.WaitForType(t, "connected")
+	sidecar.Send(t, map[string]any{"type": "open", "doc_id": document.DocumentID})
+	sidecar.WaitForType(t, "opened")
+	sidecar.Send(t, map[string]any{"type": "get_state"})
+	sidecar.WaitForMessage(t, func(message map[string]any) bool {
+		return stringField(t, message, "type") == "state" && stringField(t, message, "content") == string(minutes)
+	})
+}
+
 func TestHeadlessBrowserEditorsConvergeThroughDirectDTLS(t *testing.T) {
 	chromePath, err := exec.LookPath("google-chrome")
 	if err != nil {

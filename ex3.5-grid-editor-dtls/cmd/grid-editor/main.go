@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/service"
@@ -23,7 +24,14 @@ func (flags *peerFlags) Set(value string) error {
 	return nil
 }
 
+// Intent: Give DataTracker automation a scriptable entry point that creates
+// ordinary live documents and immutable review snapshots without conflating
+// either operation with publish-document. Source: DI-gofup.
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "document" {
+		documentMain(os.Args[2:])
+		return
+	}
 	var (
 		// Intent: Keep the copied example's one-process launcher on ex3's own
 		// default loopback port so it does not collide with ex2. Source: DI-vatub
