@@ -240,6 +240,20 @@ HTTPS collaboration workflow. A standard database migration, public
 publication, and deployment to a remote host remain outside that run.
 Source: `DI-vogun`; `DI-bonub`; `DI-mukuf`.
 
+#### Datatracker profile names in presence
+
+Update the relay before enabling Datatracker's optional `display_name` handoff
+field. Sign in as two distinct authorized Datatracker users with different
+preferred profile names. Open the same draft in separate browser profiles.
+Check that each editor shows the signed-in person's name on the **you** badge
+and the other person's name on a **live** badge. Reload one iframe and check
+the names again. A host that omits the field can still open the editor and
+uses the generic label. Source: `DI-lifir`.
+
+**Recorded run, 2026-12-21.** Two fictional owning-group chairs in separate
+Chrome profiles saw each other's names and live status on the same local
+Datatracker draft. After one iframe reloaded, both names appeared again.
+
 Run the focused lifecycle proof with:
 
 ```bash

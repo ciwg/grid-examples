@@ -72,6 +72,28 @@
   draft-bearing reads, Datatracker's host page, and browser verification.
   Architecture: DI-bonub. Analysis: [TE-niduk](../docs/thought-experiments/TE-niduk-site-hosted-grid-editor.md).
 
+### DI-lifir
+
+- ID: DI-lifir
+- Date: 2026-12-21 16:56:12 America/Los_Angeles
+- Status: active
+- Author: jj@thesalleys.com (JJ)
+- Decision: Pass Datatracker's preferred profile name through the authorized
+  embedded handoff as optional `display_name` metadata. Use the redeemed
+  session's label for the editor badge and collaborator presence.
+- Intent: Let editors recognize each other by their Datatracker profile names
+  when they collaborate on the same draft.
+- Constraints: Keep participant IDs and draft capabilities as the basis for
+  access. Keep the profile name out of launch URLs, saved browser preferences,
+  and durable handoff state. Retain the pending name in relay memory until the
+  handoff is redeemed or expires. Fall back to a generic label if the name is
+  unavailable. Keep standalone editor preferences and accept older handoff
+  requests. Update the relay before Datatracker starts sending the field.
+- Affects: Datatracker's server-side handoff client, the relay's handoff
+  request, storage and redemption, and the embedded browser's presence label.
+  Verify with two distinct authorized Datatracker accounts and a frame reload.
+  Analysis: [TE-vokof](../docs/thought-experiments/TE-vokof-embedded-profile-name.md).
+
 ## Scope
 
 Implement the generic requirements in

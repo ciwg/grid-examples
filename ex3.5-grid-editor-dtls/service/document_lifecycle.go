@@ -83,6 +83,9 @@ type browserHandoffRecord struct {
 	// Intent: Bind the permission set to the view requested by the host
 	// server when it created the handoff. Source: DI-mukuf.
 	View string `json:"view,omitempty"`
+	// Intent: Return the profile label only with the redeemed session and
+	// keep it out of durable handoff state. Source: DI-lifir.
+	DisplayName string `json:"-"`
 }
 
 type documentLifecycleState struct {
@@ -95,9 +98,10 @@ type documentLifecycleState struct {
 }
 
 type documentLifecycleStore struct {
-	path  string
-	state documentLifecycleState
-	mu    sync.Mutex
+	path                string
+	state               documentLifecycleState
+	mu                  sync.Mutex
+	handoffDisplayNames map[string]string
 }
 
 func openDocumentLifecycleStore(path string) (*documentLifecycleStore, error) {
@@ -138,11 +142,29 @@ func (store *documentLifecycleStore) initializeMaps() {
 	}
 }
 
-func (store *documentLifecycleStore) createBrowserHandoff(tokenHash string, record browserHandoffRecord) error {
+func (store *documentLifecycleStore) createBrowserHandoff(tokenHash string, record browserHandoffRecord, expiresAt time.Time) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	displayName := record.DisplayName
+	record.DisplayName = ""
 	store.state.BrowserHandoffs[tokenHash] = record
-	return store.saveLocked()
+	if err := store.saveLocked(); err != nil {
+		return err
+	}
+	if displayName != "" {
+		// Intent: Label an authorized pending handoff only during its usable
+		// lifetime, even if the browser never redeems it. Source: DI-lifir.
+		if store.handoffDisplayNames == nil {
+			store.handoffDisplayNames = make(map[string]string)
+		}
+		store.handoffDisplayNames[tokenHash] = displayName
+		time.AfterFunc(time.Until(expiresAt), func() {
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			delete(store.handoffDisplayNames, tokenHash)
+		})
+	}
+	return nil
 }
 
 func (store *documentLifecycleStore) consumeBrowserHandoff(tokenHash string, documentID string, participantID string, now time.Time) (browserHandoffRecord, error) {
@@ -164,6 +186,8 @@ func (store *documentLifecycleStore) consumeBrowserHandoff(tokenHash string, doc
 	if err := store.saveLocked(); err != nil {
 		return browserHandoffRecord{}, err
 	}
+	record.DisplayName = store.handoffDisplayNames[tokenHash]
+	delete(store.handoffDisplayNames, tokenHash)
 	return record, nil
 }
 

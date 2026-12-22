@@ -51,6 +51,9 @@ func TestBrowserHandoffIsOneTimeBoundAndDocumentScoped(t *testing.T) {
 	if session.Capabilities["sync"] == "" || session.DocumentID != first.DocumentID || session.ParticipantID != "datatracker-alice" {
 		t.Fatalf("handoff session is incomplete or unbound: %#v", session)
 	}
+	if session.DisplayName != "" {
+		t.Fatalf("handoff without a profile name returned %q", session.DisplayName)
+	}
 	consumeBrowserHandoff(t, handler, first.DocumentID, "datatracker-alice", handoff.HandoffURL, http.StatusForbidden)
 
 	wrongDocument := createBrowserHandoff(t, handler, first.DocumentID, "datatracker-alice", 0)
@@ -113,7 +116,8 @@ func TestEmbeddedBrowserHandoffProtectsDraftReads(t *testing.T) {
 	// Intent: Framing permission and document access are independent. A
 	// hosted draft must require its own capability even over loopback.
 	// Source: DI-mukuf.
-	app, err := service.NewApp(t.TempDir(), service.AppOptions{
+	root := t.TempDir()
+	app, err := service.NewApp(root, service.AppOptions{
 		RemoteAccessToken:   browserHandoffBootstrap,
 		DocumentInitializer: service.NewNodeDocumentInitializer("node", filepath.Join("..", "cmd", "grid-nvim-sidecar", "src", "document-initializer.mjs")),
 	})
@@ -133,8 +137,12 @@ func TestEmbeddedBrowserHandoffProtectsDraftReads(t *testing.T) {
 	if frame.Code != http.StatusOK || frame.Header().Get("Content-Security-Policy") != "frame-ancestors "+origin {
 		t.Fatalf("compact frame status=%d frame policy=%q", frame.Code, frame.Header().Get("Content-Security-Policy"))
 	}
+	// Intent: Keep the Unicode profile label out of the launch and durable
+	// state while returning it to the authorized editor. Source: DI-lifir.
+	const displayName = "Alice Muñoz"
 	payload, err := json.Marshal(map[string]string{
 		"document_id": first.DocumentID, "participant_id": "datatracker-fixture-chair", "view": "embed",
+		"display_name": "  " + displayName + "  ",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +162,15 @@ func TestEmbeddedBrowserHandoffProtectsDraftReads(t *testing.T) {
 	if err != nil || handoffURL.Path != "/embed" {
 		t.Fatal("handoff did not select the compact view")
 	}
+	if handoffURL.Query().Has("display_name") || strings.Contains(response.Body.String(), displayName) {
+		t.Fatal("handoff creation response included the profile name")
+	}
+	assertNoSecretsInLifecycleFiles(t, root, displayName)
 	session := consumeBrowserHandoff(t, handler, first.DocumentID, "datatracker-fixture-chair", handoff.HandoffURL, http.StatusOK)
+	if session.DisplayName != displayName {
+		t.Fatalf("embedded handoff profile name = %q, want %q", session.DisplayName, displayName)
+	}
+	assertNoSecretsInLifecycleFiles(t, root, displayName)
 	if len(session.Capabilities) != 2 || session.Capabilities["sync"] == "" || session.Capabilities["awareness"] == "" {
 		t.Fatal("embedded handoff returned unexpected capabilities")
 	}

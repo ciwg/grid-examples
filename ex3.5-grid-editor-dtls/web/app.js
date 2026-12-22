@@ -33361,6 +33361,9 @@ var state = {
 };
 participantEl.textContent = state.participantID;
 docIDInput.value = state.documentID;
+function presenceDisplayName() {
+  return embedded ? state.remoteSession?.display_name || "Browser User" : state.prefs.displayName;
+}
 function applyPreferences(nextPrefs, options = {}) {
   state.prefs = nextPrefs;
   document.body.dataset.theme = nextPrefs.theme;
@@ -33375,7 +33378,7 @@ function applyPreferences(nextPrefs, options = {}) {
   }
   state.editor?.setLineNumbers(nextPrefs.lineNumbers);
   if (state.awareness) {
-    state.awareness.setName(nextPrefs.displayName);
+    state.awareness.setName(presenceDisplayName());
     state.awareness.setColor(nextPrefs.color);
   }
   renderHelp();
@@ -33485,11 +33488,12 @@ async function bootDocument(documentID) {
     cleanURL.searchParams.delete("access_token");
     window.history.replaceState({}, "", cleanURL.toString());
   }
+  state.remoteSession = remoteSession;
   const awareness = new RelayAwarenessClient({
     basePath,
     participantID: state.participantID,
     documentID,
-    displayName: state.prefs.displayName,
+    displayName: presenceDisplayName(),
     color: state.prefs.color,
     capabilities: remoteSession?.capabilities || {}
   });
@@ -33500,7 +33504,6 @@ async function bootDocument(documentID) {
     awareness,
     capabilities: remoteSession?.capabilities || {}
   });
-  state.remoteSession = remoteSession;
   if (embedded) {
     window.setTimeout(expireEmbeddedSession, Math.max(0, Date.parse(remoteSession.expires_at) - Date.now()));
   }
@@ -33723,7 +33726,7 @@ function renderPeers(states) {
   const selfBadge = document.createElement("div");
   selfBadge.className = "peer-badge self-badge";
   selfBadge.dataset.presenceState = "self";
-  selfBadge.innerHTML = `<span class="swatch" style="background:${state.prefs.color}"></span><strong>${escapeHTML3(state.prefs.displayName || "You")}</strong><span>you</span>`;
+  selfBadge.innerHTML = `<span class="swatch" style="background:${state.prefs.color}"></span><strong>${escapeHTML3(presenceDisplayName() || "You")}</strong><span>you</span>`;
   peerBadgesEl.appendChild(selfBadge);
   const counts = { live: 0, stale: 0, offline: 0 };
   for (const peer of remotePeers) {

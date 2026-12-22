@@ -230,6 +230,7 @@ func (server *Server) handleBrowserHandoffs(writer http.ResponseWriter, request 
 		ParticipantID    string `json:"participant_id"`
 		ExpiresInSeconds int    `json:"expires_in_seconds"`
 		View             string `json:"view"`
+		DisplayName      string `json:"display_name"`
 	}
 	if err := decodeJSONBody(writer, request, &payload); err != nil {
 		http.Error(writer, "invalid browser handoff request", http.StatusBadRequest)
@@ -244,6 +245,9 @@ func (server *Server) handleBrowserHandoffs(writer http.ResponseWriter, request 
 		ParticipantID:    payload.ParticipantID,
 		ExpiresInSeconds: payload.ExpiresInSeconds,
 		View:             payload.View,
+		// Intent: Pass the authorized host's label to the handoff without
+		// including it in the launch URL. Source: DI-lifir.
+		DisplayName: payload.DisplayName,
 	})
 	if err != nil {
 		status := http.StatusBadRequest

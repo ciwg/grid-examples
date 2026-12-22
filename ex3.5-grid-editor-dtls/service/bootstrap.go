@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 )
 
 const mutationCapabilityTTL = 30 * time.Minute
@@ -26,6 +28,7 @@ type RemoteSession struct {
 	ParticipantID string            `json:"participant_id"`
 	ExpiresAt     string            `json:"expires_at"`
 	Capabilities  map[string]string `json:"capabilities"`
+	DisplayName   string            `json:"display_name,omitempty"`
 }
 
 // BrowserHandoffRequest is the server-to-server request used to create a
@@ -36,6 +39,7 @@ type BrowserHandoffRequest struct {
 	ParticipantID    string
 	ExpiresInSeconds int
 	View             string
+	DisplayName      string
 }
 
 // BrowserHandoff contains the opaque, one-time value that may be sent to a
@@ -149,12 +153,19 @@ func (app *App) CreateBrowserHandoff(request BrowserHandoffRequest) (BrowserHand
 	token := base64.RawURLEncoding.EncodeToString(raw)
 	digest := sha256.Sum256([]byte(token))
 	expiresAt := time.Now().UTC().Add(ttl)
+	// Intent: Use the host's preferred profile name as plain presence text
+	// for this embedded session. Source: DI-lifir.
+	var displayName string
+	if request.View == browserHandoffViewEmbed {
+		displayName = normalizeBrowserDisplayName(request.DisplayName)
+	}
 	if err := app.documentLifecycle.createBrowserHandoff(hex.EncodeToString(digest[:]), browserHandoffRecord{
 		DocumentID:    request.DocumentID,
 		ParticipantID: request.ParticipantID,
 		ExpiresAt:     expiresAt.Format(time.RFC3339Nano),
 		View:          request.View,
-	}); err != nil {
+		DisplayName:   displayName,
+	}, expiresAt); err != nil {
 		return BrowserHandoff{}, fmt.Errorf("save browser handoff: %w", err)
 	}
 	return BrowserHandoff{DocumentID: request.DocumentID, ParticipantID: request.ParticipantID, ExpiresAt: expiresAt.Format(time.RFC3339Nano), Token: token, View: request.View}, nil
@@ -175,7 +186,26 @@ func (app *App) ConsumeBrowserHandoff(documentID string, participantID string, t
 	if err != nil {
 		return RemoteSession{}, err
 	}
-	return app.issueRemoteSession(documentID, participantID, browserHandoffSessionTTL, record.View)
+	session, err := app.issueRemoteSession(documentID, participantID, browserHandoffSessionTTL, record.View)
+	if err != nil {
+		return RemoteSession{}, err
+	}
+	session.DisplayName = record.DisplayName
+	return session, nil
+}
+
+func normalizeBrowserDisplayName(displayName string) string {
+	displayName = strings.Map(func(character rune) rune {
+		if unicode.IsControl(character) {
+			return ' '
+		}
+		return character
+	}, displayName)
+	characters := []rune(strings.TrimSpace(displayName))
+	if len(characters) > 80 {
+		return strings.TrimSpace(string(characters[:80]))
+	}
+	return string(characters)
 }
 
 // IssueDocumentLifecycleSession issues the narrow short-lived capabilities a
