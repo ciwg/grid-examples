@@ -174,6 +174,72 @@ an edit from another relay arrives through direct DTLS. Freeze a snapshot
 before the peer edit, compare the exported bytes afterward, and reload the
 frame to check handoff renewal. Use fictional minutes. Source: `DI-mukuf`.
 
+#### HTTPS staging with Datatracker
+
+Record the Git revisions of Datatracker and Grid Editor before testing.
+Prepare a separate Datatracker deployment and database. Build Datatracker's
+legacy static assets with `npm run legacy:build` so the collaborative-minutes
+workspace script is served with the rest of the site. Build the relay from
+the selected Ex3.5 revision. Use fictional Markdown minutes linked to a
+session and two fictional accounts with the same test role in different
+groups. Source: `DI-gofup`; `DI-vogun`; `DI-mukuf`.
+
+Use HTTPS on both the Datatracker and editor origins. Configure the relay's
+`--embed-parent-origin` flag with the Datatracker origin, including the port
+when it is nonstandard. Configure `GRID_EDITOR_BASE_URL` with the browser-
+reachable HTTPS editor origin, and configure the existing server-only
+bootstrap credential resolver and per-action roles. If a reverse proxy
+terminates TLS, it needs to convey the public host and HTTPS scheme to the
+relay so the handoff URL names the expected editor origin. The Datatracker
+server and the test browser must trust the editor certificate. Use a staging
+CA or a trusted certificate for the selected origins. Source: `DI-sokor`;
+`DI-bonub`; `DI-mukuf`.
+
+1. Sign in normally to Datatracker as the chair of the group that owns the
+   minutes. Open **Collaborative minutes** from the session's minutes row.
+2. Start collaboration. Confirm the browser stays on the Datatracker HTTPS
+   page and the compact editor loads on the configured HTTPS origin.
+3. Freeze a snapshot and download its Markdown. Record the SHA-256 of those
+   bytes locally.
+4. Open the live document on a separate Ex3.5 relay connected over direct
+   DTLS and enter an edit. Confirm it reaches the embedded editor. Bypass
+   the browser cache for the second download, require HTTP 200, and compare
+   its hash with the first download.
+5. Reload the iframe. Confirm the host authorizes a fresh handoff and the
+   live draft includes the peer edit. Preserve only sanitized results.
+6. Sign in as the chair of an unrelated group and verify that the session
+   page omits the workspace link. Its workspace and reviewed-export requests
+   should return HTTP 403. Check unauthorized draft reads separately with
+   the focused Ex3.5 contract test above.
+
+Record which migration and static build commands ran, whether the browsers
+and relays shared a physical host, and whether any fixture settings differed
+from the deployed configuration. Remove temporary credentials, browser
+profiles, and fixture data after verification. Source: `DI-vogun`;
+`DI-mukuf`.
+
+**Recorded run, 2026-12-21.** Grid Examples `b7a8dfa72fe7` and the
+`computerscienceiscool/datatracker` fork at `f10339df9dbb` passed with Chrome,
+Caddy, PostgreSQL 17, and two Ex3.5 relays on one physical host. Datatracker
+and the editor used separate HTTPS origins with a local staging CA. The
+owning-group chair signed in through Datatracker, imported the minutes, and
+opened the compact editor. An edit from a standalone browser on the second
+relay reached the iframe over direct relay-to-relay DTLS. Both reviewed-export
+requests returned HTTP 200 with identical bytes, and the live draft reopened
+after an iframe reload. The unrelated chair saw no workspace link and got
+HTTP 403 from the workspace and reviewed-export endpoints.
+
+Datatracker's `manage.py check` passed with configured checks silenced. On
+the empty fixture database, `manage.py migrate --noinput` stopped at
+`name.0006_feedbacktypename_data`, which expects seeded reference rows. The
+browser run used Django's test-style migration override with
+`manage.py migrate --noinput --run-syncdb` and fictional fixtures. It rebuilt
+the workspace JavaScript with Datatracker's Parcel configuration and reused
+the other static assets from an existing build. The scope was the local
+HTTPS collaboration workflow. A standard database migration, public
+publication, and deployment to a remote host remain outside that run.
+Source: `DI-vogun`; `DI-bonub`; `DI-mukuf`.
+
 Run the focused lifecycle proof with:
 
 ```bash
