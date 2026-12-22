@@ -58,7 +58,8 @@ func (server *Server) handleWebRTCOffer(writer http.ResponseWriter, request *htt
 		protocolCID = server.app.awarenessPCID.String()
 	}
 	expectedParticipantID := ""
-	if !requestIsLoopback(request) {
+	var capabilityExpiresAt time.Time
+	if !server.allowsLocalBrowserAccess(request) {
 		// Intent: Keep remote WebRTC mutation admission equivalent to the
 		// WebSocket and HTTP paths: a browser must present a scoped signed
 		// capability before its DTLS-backed DataChannel is established. Source:
@@ -89,6 +90,9 @@ func (server *Server) handleWebRTCOffer(writer http.ResponseWriter, request *htt
 			return
 		}
 		expectedParticipantID = claims.Audience
+		if server.frameAncestors != "" {
+			capabilityExpiresAt = claims.ExpiresAt
+		}
 	}
 	since := uint64(0)
 	if raw := request.URL.Query().Get("since"); raw != "" {
@@ -135,7 +139,26 @@ func (server *Server) handleWebRTCOffer(writer http.ResponseWriter, request *htt
 		return
 	}
 	<-gatherComplete
-	writeJSON(writer, http.StatusOK, webRTCOfferResponse{Answer: *peer.LocalDescription()})
+	localDescription := *peer.LocalDescription()
+	// Intent: Close a hosted browser channel when its document capability
+	// expires so the host has to authorize a fresh handoff. Source: DI-mukuf.
+	if !capabilityExpiresAt.IsZero() {
+		if !time.Now().Before(capabilityExpiresAt) {
+			session.close()
+			http.Error(writer, "browser permission expired", http.StatusForbidden)
+			return
+		}
+		go func() {
+			expiry := time.NewTimer(time.Until(capabilityExpiresAt))
+			defer expiry.Stop()
+			select {
+			case <-expiry.C:
+				session.close()
+			case <-session.closed:
+			}
+		}()
+	}
+	writeJSON(writer, http.StatusOK, webRTCOfferResponse{Answer: localDescription})
 }
 
 func (session *webRTCSession) handleDataChannel(channel *webrtc.DataChannel) {

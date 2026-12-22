@@ -14,6 +14,7 @@ const documentLifecycleCapabilityID = "document-lifecycle"
 const defaultBrowserHandoffTTL = 2 * time.Minute
 const maximumBrowserHandoffTTL = 5 * time.Minute
 const browserHandoffSessionTTL = 15 * time.Minute
+const browserHandoffViewEmbed = "embed"
 
 type AppOptions struct {
 	RemoteAccessToken   string
@@ -34,6 +35,7 @@ type BrowserHandoffRequest struct {
 	DocumentID       string
 	ParticipantID    string
 	ExpiresInSeconds int
+	View             string
 }
 
 // BrowserHandoff contains the opaque, one-time value that may be sent to a
@@ -44,6 +46,7 @@ type BrowserHandoff struct {
 	ParticipantID string `json:"participant_id"`
 	ExpiresAt     string `json:"expires_at"`
 	Token         string `json:"-"`
+	View          string `json:"view,omitempty"`
 }
 
 func (app *App) RemoteAccessEnabled() bool {
@@ -64,10 +67,10 @@ func (app *App) IssueRemoteSession(documentID string, participantID string) (Rem
 	if err := validateParticipantID(participantID); err != nil {
 		return RemoteSession{}, err
 	}
-	return app.issueRemoteSession(documentID, participantID, mutationCapabilityTTL)
+	return app.issueRemoteSession(documentID, participantID, mutationCapabilityTTL, "")
 }
 
-func (app *App) issueRemoteSession(documentID string, participantID string, ttl time.Duration) (RemoteSession, error) {
+func (app *App) issueRemoteSession(documentID string, participantID string, ttl time.Duration, view string) (RemoteSession, error) {
 	// Intent: Keep remote bootstrap local and provisional while issuing
 	// short-lived capabilities with exact profile audiences, including the
 	// dedicated restore promise. Browser-handoff sessions deliberately use a
@@ -81,6 +84,20 @@ func (app *App) issueRemoteSession(documentID string, participantID string, ttl 
 	if err != nil {
 		return RemoteSession{}, err
 	}
+	session := RemoteSession{
+		DocumentID:    documentID,
+		ParticipantID: participantID,
+		ExpiresAt:     claims.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		Capabilities: map[string]string{
+			"sync":      syncToken,
+			"awareness": awarenessToken,
+		},
+	}
+	// Intent: A host-authorized frame can edit its document and show
+	// presence. The host retains review and export. Source: DI-mukuf.
+	if view == browserHandoffViewEmbed {
+		return session, nil
+	}
 	metadataToken, _, err := issueMutationCapability(app.identity, participantID, documentID, app.metadataPCID.String(), "mutate", ttl)
 	if err != nil {
 		return RemoteSession{}, err
@@ -93,18 +110,10 @@ func (app *App) issueRemoteSession(documentID string, participantID string, ttl 
 	if err != nil {
 		return RemoteSession{}, err
 	}
-	return RemoteSession{
-		DocumentID:    documentID,
-		ParticipantID: participantID,
-		ExpiresAt:     claims.ExpiresAt.UTC().Format(time.RFC3339),
-		Capabilities: map[string]string{
-			"sync":      syncToken,
-			"awareness": awarenessToken,
-			"metadata":  metadataToken,
-			"publish":   publishToken,
-			"restore":   restoreToken,
-		},
-	}, nil
+	session.Capabilities["metadata"] = metadataToken
+	session.Capabilities["publish"] = publishToken
+	session.Capabilities["restore"] = restoreToken
+	return session, nil
 }
 
 // CreateBrowserHandoff persists the hash of a random, one-time browser
@@ -113,6 +122,9 @@ func (app *App) issueRemoteSession(documentID string, participantID string, ttl 
 func (app *App) CreateBrowserHandoff(request BrowserHandoffRequest) (BrowserHandoff, error) {
 	if !app.RemoteAccessEnabled() {
 		return BrowserHandoff{}, fmt.Errorf("remote mutation bootstrap is disabled")
+	}
+	if request.View != "" && request.View != browserHandoffViewEmbed {
+		return BrowserHandoff{}, fmt.Errorf("invalid browser handoff view")
 	}
 	if err := validateDocumentID(request.DocumentID); err != nil {
 		return BrowserHandoff{}, err
@@ -138,11 +150,14 @@ func (app *App) CreateBrowserHandoff(request BrowserHandoffRequest) (BrowserHand
 	digest := sha256.Sum256([]byte(token))
 	expiresAt := time.Now().UTC().Add(ttl)
 	if err := app.documentLifecycle.createBrowserHandoff(hex.EncodeToString(digest[:]), browserHandoffRecord{
-		DocumentID: request.DocumentID, ParticipantID: request.ParticipantID, ExpiresAt: expiresAt.Format(time.RFC3339Nano),
+		DocumentID:    request.DocumentID,
+		ParticipantID: request.ParticipantID,
+		ExpiresAt:     expiresAt.Format(time.RFC3339Nano),
+		View:          request.View,
 	}); err != nil {
 		return BrowserHandoff{}, fmt.Errorf("save browser handoff: %w", err)
 	}
-	return BrowserHandoff{DocumentID: request.DocumentID, ParticipantID: request.ParticipantID, ExpiresAt: expiresAt.Format(time.RFC3339Nano), Token: token}, nil
+	return BrowserHandoff{DocumentID: request.DocumentID, ParticipantID: request.ParticipantID, ExpiresAt: expiresAt.Format(time.RFC3339Nano), Token: token, View: request.View}, nil
 }
 
 // ConsumeBrowserHandoff turns one opaque, document-bound handoff into the
@@ -156,10 +171,11 @@ func (app *App) ConsumeBrowserHandoff(documentID string, participantID string, t
 		return RemoteSession{}, fmt.Errorf("browser handoff denied")
 	}
 	digest := sha256.Sum256([]byte(token))
-	if err := app.documentLifecycle.consumeBrowserHandoff(hex.EncodeToString(digest[:]), documentID, participantID, time.Now().UTC()); err != nil {
+	record, err := app.documentLifecycle.consumeBrowserHandoff(hex.EncodeToString(digest[:]), documentID, participantID, time.Now().UTC())
+	if err != nil {
 		return RemoteSession{}, err
 	}
-	return app.issueRemoteSession(documentID, participantID, browserHandoffSessionTTL)
+	return app.issueRemoteSession(documentID, participantID, browserHandoffSessionTTL, record.View)
 }
 
 // IssueDocumentLifecycleSession issues the narrow short-lived capabilities a

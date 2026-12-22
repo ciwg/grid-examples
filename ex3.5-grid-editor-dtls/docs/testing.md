@@ -158,12 +158,21 @@ covered by `service.TestDocumentLifecycleRemoteCapabilityCreatesAndSnapshots`.
 Run the focused contract suite from the exercise root:
 
 ```bash
-go test ./service -run 'Test(BrowserHandoffIsOneTimeBoundAndDocumentScoped|DocumentLifecycleRemoteCapabilityCreatesAndSnapshots)' -count=1
+go test ./service -run 'Test(BrowserHandoffIsOneTimeBoundAndDocumentScoped|EmbeddedBrowserHandoffProtectsDraftReads|DocumentLifecycleRemoteCapabilityCreatesAndSnapshots)' -count=1
 (cd web && npm test)
 ```
 
 The exact provider request/response contract is in
 [browser-handoff-api.md](browser-handoff-api.md). Source: `DI-sokor`.
+
+`service.TestEmbeddedBrowserHandoffProtectsDraftReads` checks the compact
+handoff URL, configured frame policy, restricted permission set, and remote
+draft reads, including a loopback request and a token for another document.
+A browser deployment check should also start at an actual Datatracker
+session page, open the workspace, type in the compact frame, and verify that
+an edit from another relay arrives through direct DTLS. Freeze a snapshot
+before the peer edit, compare the exported bytes afterward, and reload the
+frame to check handoff renewal. Use fictional minutes. Source: `DI-mukuf`.
 
 Run the focused lifecycle proof with:
 

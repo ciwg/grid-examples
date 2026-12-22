@@ -80,6 +80,9 @@ type browserHandoffRecord struct {
 	ParticipantID string `json:"participant_id"`
 	ExpiresAt     string `json:"expires_at"`
 	ConsumedAt    string `json:"consumed_at,omitempty"`
+	// Intent: Bind the permission set to the view requested by the host
+	// server when it created the handoff. Source: DI-mukuf.
+	View string `json:"view,omitempty"`
 }
 
 type documentLifecycleState struct {
@@ -142,23 +145,26 @@ func (store *documentLifecycleStore) createBrowserHandoff(tokenHash string, reco
 	return store.saveLocked()
 }
 
-func (store *documentLifecycleStore) consumeBrowserHandoff(tokenHash string, documentID string, participantID string, now time.Time) error {
+func (store *documentLifecycleStore) consumeBrowserHandoff(tokenHash string, documentID string, participantID string, now time.Time) (browserHandoffRecord, error) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	record, found := store.state.BrowserHandoffs[tokenHash]
 	if !found || record.DocumentID != documentID || record.ParticipantID != participantID || record.ConsumedAt != "" {
-		return fmt.Errorf("browser handoff denied")
+		return browserHandoffRecord{}, fmt.Errorf("browser handoff denied")
 	}
 	expiresAt, err := time.Parse(time.RFC3339, record.ExpiresAt)
 	if err != nil || !now.Before(expiresAt) {
-		return fmt.Errorf("browser handoff denied")
+		return browserHandoffRecord{}, fmt.Errorf("browser handoff denied")
 	}
 	// Intent: Mark the matching opaque handoff consumed in the same durable
 	// lifecycle write that verifies its binding so a replay cannot receive a
 	// second capability set after a restart. Source: DI-sokor.
 	record.ConsumedAt = now.UTC().Format(time.RFC3339Nano)
 	store.state.BrowserHandoffs[tokenHash] = record
-	return store.saveLocked()
+	if err := store.saveLocked(); err != nil {
+		return browserHandoffRecord{}, err
+	}
+	return record, nil
 }
 
 func (store *documentLifecycleStore) saveLocked() error {

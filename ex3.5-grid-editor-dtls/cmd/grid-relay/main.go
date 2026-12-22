@@ -31,19 +31,30 @@ func main() {
 		// Intent: Keep each decentralized Ex3.5 node's persisted identity, DTLS
 		// keys, and signed-object log separate from the WebSocket example. Source:
 		// DI-pirov.
-		dataRoot          = flag.String("data-root", ".grid-editor-dtls", "local runtime data root")
-		remoteAccessToken = flag.String("remote-access-token", "", "optional bootstrap token for remote mutation sessions")
-		dtlsListen        = flag.String("dtls-listen", ":7026", "direct DTLS/UDP listen address")
-		dtlsAdvertise     = flag.String("dtls-advertise", "", "public direct DTLS/UDP endpoint to place in a peer invitation")
-		browserTransport  = flag.String("browser-transport", "webrtc", "browser live transport: webrtc, websocket, or polling")
-		peers             peerFlags
+		dataRoot           = flag.String("data-root", ".grid-editor-dtls", "local runtime data root")
+		remoteAccessToken  = flag.String("remote-access-token", "", "optional bootstrap token for remote mutation sessions")
+		dtlsListen         = flag.String("dtls-listen", ":7026", "direct DTLS/UDP listen address")
+		dtlsAdvertise      = flag.String("dtls-advertise", "", "public direct DTLS/UDP endpoint to place in a peer invitation")
+		browserTransport   = flag.String("browser-transport", "webrtc", "browser live transport: webrtc, websocket, or polling")
+		peers              peerFlags
+		embedParentOrigins []string
 	)
 	flag.Var(&peers, "dtls-peer", "base64url JSON direct-peer invitation (repeatable)")
+	// Intent: An operator explicitly enables embedded browser access for
+	// each host origin, independent of DTLS peer invitations. Source: DI-mukuf.
+	flag.Func("embed-parent-origin", "HTTP or HTTPS origin allowed to embed the editor (repeatable)", func(origin string) error {
+		embedParentOrigins = append(embedParentOrigins, origin)
+		return nil
+	})
 	flag.Parse()
 
 	app, err := service.NewApp(*dataRoot, service.AppOptions{RemoteAccessToken: *remoteAccessToken})
 	if err != nil {
 		log.Fatalf("new relay: %v", err)
+	}
+	server, err := service.NewServerWithEmbedding(app, *browserTransport, embedParentOrigins)
+	if err != nil {
+		log.Fatalf("configure browser embedding: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -63,7 +74,6 @@ func main() {
 		log.Fatalf("start direct dtls peer delivery: %v", err)
 	}
 
-	server := service.NewServerWithBrowserTransport(app, *browserTransport)
 	log.Printf("grid-relay listening on %s", *listen)
 	log.Printf("relay author=%s", app.Meta().LocalID)
 	log.Printf("dtls endpoint=%s", *dtlsListen)

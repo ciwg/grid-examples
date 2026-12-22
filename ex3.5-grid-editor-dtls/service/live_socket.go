@@ -72,7 +72,7 @@ func (server *Server) handleSyncSocket(writer http.ResponseWriter, request *http
 	}
 	defer closeSocket(socket)
 	expectedParticipantID := ""
-	if !requestIsLoopback(request) {
+	if !server.allowsLocalBrowserAccess(request) {
 		participantID, err := server.authorizeSocket(socket, documentID, server.app.documentPCID.String())
 		if err != nil {
 			return
@@ -201,7 +201,7 @@ func (server *Server) handleAwarenessSocket(writer http.ResponseWriter, request 
 	}
 	defer closeSocket(socket)
 	expectedParticipantID := ""
-	if !requestIsLoopback(request) {
+	if !server.allowsLocalBrowserAccess(request) {
 		participantID, err := server.authorizeSocket(socket, documentID, server.app.awarenessPCID.String())
 		if err != nil {
 			return
@@ -359,6 +359,13 @@ func (server *Server) authorizeSocket(socket *websocketConn, documentID string, 
 			return "", err
 		}
 		return "", fmt.Errorf("capability audience missing")
+	}
+	// Intent: End both reads and writes on a hosted socket when the
+	// document capability expires. Source: DI-mukuf.
+	if server.frameAncestors != "" {
+		if err := socket.conn.SetDeadline(claims.ExpiresAt); err != nil {
+			return "", fmt.Errorf("set hosted browser socket expiry: %w", err)
+		}
 	}
 	return claims.Audience, nil
 }

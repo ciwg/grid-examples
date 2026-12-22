@@ -173,7 +173,11 @@ export class RelayAwarenessClient {
   }
 
   async poll() {
-    const response = await fetch(`${this.basePath}/awareness`);
+    // Intent: Hosted presence polls need the same document-scoped permission
+    // as the live presence transport. Source: DI-mukuf.
+    const response = await fetch(`${this.basePath}/awareness`, {
+      headers: bearerHeaders(this.capabilities.awareness),
+    });
     if (!response.ok) {
       throw new Error(`awareness GET failed: ${response.status}`);
     }

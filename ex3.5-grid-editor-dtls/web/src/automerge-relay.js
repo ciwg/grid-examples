@@ -252,7 +252,11 @@ export class AutomergeRelayClient {
     // Source: DI-rabod
     let cursor = startOffset;
     while (true) {
-      const response = await fetch(`${this.basePath}/sync?since=${cursor}&limit=256`);
+      // Intent: Recovery reads for hosted drafts use the same document
+      // capability as the live transport. Source: DI-mukuf.
+      const response = await fetch(`${this.basePath}/sync?since=${cursor}&limit=256`, {
+        headers: bearerHeaders(this.capabilities.sync),
+      });
       if (!response.ok) {
         throw new Error(`sync GET failed: ${response.status}`);
       }

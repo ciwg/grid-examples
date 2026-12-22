@@ -122,3 +122,35 @@ DataTracker remains responsible for authorization, redirects, and its mapping
 between a meeting/minutes record and Grid Editor's `document_id`. Grid Editor
 remains responsible for handoff binding, replay prevention, capability scope,
 and expiry. Source: DI-sokor.
+
+## Host-site embedding
+
+The relay can serve a compact editor at `/embed` on its own HTTP origin. Enable
+it with the repeatable `--embed-parent-origin` flag, set to the exact origin of
+the host page, for example `--embed-parent-origin https://datatracker.example`.
+For HTTPS host pages, expose the editor over HTTPS too. The configured editor
+base URL must be reachable from both the host server and the browser. Source:
+DI-bonub; DI-mukuf.
+
+After authorizing the user, the host requests a normal browser handoff with
+the additional JSON field `"view": "embed"`. Ex3.5 returns a handoff URL at
+`/embed` and records the view with the one-time handoff. Redemption uses the
+existing document-local browser exchange and issues `sync` and `awareness`
+capabilities. Hosts can freeze and export using the server-side lifecycle
+API. Datatracker can put its own authorization endpoint in the iframe `src`;
+that endpoint redirects the frame to the compact editor URL. Source: DI-mukuf.
+
+When a fresh handoff is needed, the iframe sends a `postMessage` object with
+`type: "grid-editor:reauthorize"`. The host verifies both the editor origin and
+the sending iframe's `contentWindow`, then reloads its own authorized iframe
+endpoint. The message carries no credential or document identity. If there
+are unsynced local edits at expiry, the frame preserves their visible text
+for the user to copy before reopening. Source: DI-mukuf.
+
+Embedding-enabled relays require a document capability for live draft reads,
+including state and sync recovery. The relay-wide HTTP message feed and
+metadata catalog are disabled in this deployment mode. Browser WebRTC and
+WebSocket sessions terminate when their capabilities expire. Direct DTLS
+between peer nodes continues to use the existing transport. Use a dedicated
+editor instance per independent site until shared service isolation has been
+designed and verified. Source: DI-bonub; DI-mukuf.

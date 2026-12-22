@@ -109,6 +109,81 @@ func TestBrowserHandoffIsOneTimeBoundAndDocumentScoped(t *testing.T) {
 	assertNoSecretsInLifecycleFiles(t, root, browserHandoffBootstrap, handoffToken(t, handoff.HandoffURL), handoffToken(t, wrongDocument.HandoffURL), handoffToken(t, wrongParticipant.HandoffURL), handoffToken(t, persisted.HandoffURL), handoffToken(t, expired.HandoffURL))
 }
 
+func TestEmbeddedBrowserHandoffProtectsDraftReads(t *testing.T) {
+	// Intent: Framing permission and document access are independent. A
+	// hosted draft must require its own capability even over loopback.
+	// Source: DI-mukuf.
+	app, err := service.NewApp(t.TempDir(), service.AppOptions{
+		RemoteAccessToken:   browserHandoffBootstrap,
+		DocumentInitializer: service.NewNodeDocumentInitializer("node", filepath.Join("..", "cmd", "grid-nvim-sidecar", "src", "document-initializer.mjs")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := createHandoffDocument(t, app, "First fictional minutes")
+	second := createHandoffDocument(t, app, "Second fictional minutes")
+	origin := "https://datatracker.example"
+	server, err := service.NewServerWithEmbedding(app, "webrtc", []string{origin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := server.Handler()
+	frame := httptest.NewRecorder()
+	handler.ServeHTTP(frame, httptest.NewRequest(http.MethodGet, "/embed", nil))
+	if frame.Code != http.StatusOK || frame.Header().Get("Content-Security-Policy") != "frame-ancestors "+origin {
+		t.Fatalf("compact frame status=%d frame policy=%q", frame.Code, frame.Header().Get("Content-Security-Policy"))
+	}
+	payload, err := json.Marshal(map[string]string{
+		"document_id": first.DocumentID, "participant_id": "datatracker-fixture-chair", "view": "embed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "https://editor.example/api/browser-handoffs", bytes.NewReader(payload))
+	request.Header.Set("X-Grid-Access-Token", browserHandoffBootstrap)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusCreated {
+		t.Fatalf("embedded handoff status=%d", response.Code)
+	}
+	var handoff browserHandoffResult
+	if err := json.Unmarshal(response.Body.Bytes(), &handoff); err != nil {
+		t.Fatal(err)
+	}
+	handoffURL, err := url.Parse(handoff.HandoffURL)
+	if err != nil || handoffURL.Path != "/embed" {
+		t.Fatal("handoff did not select the compact view")
+	}
+	session := consumeBrowserHandoff(t, handler, first.DocumentID, "datatracker-fixture-chair", handoff.HandoffURL, http.StatusOK)
+	if len(session.Capabilities) != 2 || session.Capabilities["sync"] == "" || session.Capabilities["awareness"] == "" {
+		t.Fatal("embedded handoff returned unexpected capabilities")
+	}
+	for _, test := range []struct {
+		name, path, capability string
+		status                 int
+	}{
+		{"no draft permission", "/api/local/documents/" + first.DocumentID + "/state", "", http.StatusForbidden},
+		{"same document", "/api/local/documents/" + first.DocumentID + "/state", session.Capabilities["sync"], http.StatusOK},
+		{"wrong document", "/api/local/documents/" + second.DocumentID + "/state", session.Capabilities["sync"], http.StatusForbidden},
+		{"no sync permission", "/api/local/documents/" + first.DocumentID + "/sync", "", http.StatusForbidden},
+		{"no presence permission", "/api/local/documents/" + first.DocumentID + "/awareness", "", http.StatusForbidden},
+		{"public relay feed", "/api/peer/messages", "", http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			read := httptest.NewRequest(http.MethodGet, test.path, nil)
+			read.RemoteAddr = "127.0.0.1:40000"
+			if test.capability != "" {
+				read.Header.Set("Authorization", "Bearer "+test.capability)
+			}
+			result := httptest.NewRecorder()
+			handler.ServeHTTP(result, read)
+			if result.Code != test.status {
+				t.Fatalf("read status=%d, want %d", result.Code, test.status)
+			}
+		})
+	}
+}
+
 func createHandoffDocument(t *testing.T, app *service.App, title string) service.DocumentRecord {
 	t.Helper()
 	document, created, err := app.CreateDocument(service.DocumentCreateRequest{Title: title, Format: "markdown", Content: []byte("# " + title + "\n")})

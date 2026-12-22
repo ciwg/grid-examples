@@ -27525,7 +27525,9 @@ var RelayAwarenessClient = class {
     this.startHeartbeat();
   }
   async poll() {
-    const response = await fetch(`${this.basePath}/awareness`);
+    const response = await fetch(`${this.basePath}/awareness`, {
+      headers: bearerHeaders(this.capabilities.awareness)
+    });
     if (!response.ok) {
       throw new Error(`awareness GET failed: ${response.status}`);
     }
@@ -32048,7 +32050,9 @@ var AutomergeRelayClient = class {
   async fetchSyncFeed(startOffset) {
     let cursor = startOffset;
     while (true) {
-      const response = await fetch(`${this.basePath}/sync?since=${cursor}&limit=256`);
+      const response = await fetch(`${this.basePath}/sync?since=${cursor}&limit=256`, {
+        headers: bearerHeaders(this.capabilities.sync)
+      });
       if (!response.ok) {
         throw new Error(`sync GET failed: ${response.status}`);
       }
@@ -33328,14 +33332,17 @@ var settingsFields = {
 };
 var preferences = new PreferencesStore();
 var registry = new DocumentRegistry();
+var embedded = window.__GRID_EMBEDDED__ === true;
+document.body.dataset.embedded = String(embedded);
 var startupParameters = new URLSearchParams(window.location.search);
+var startupDocumentID = startupParameters.get("doc");
 var startupHandoff = startupParameters.get("handoff") || "";
 var startupHandoffParticipant = startupParameters.get("participant_id") || "";
 var state = {
-  documentID: startupParameters.get("doc") || "demo",
-  accessToken: startupHandoff ? "" : startupParameters.get("access_token") || "",
+  documentID: startupDocumentID || (embedded ? "" : "demo"),
+  accessToken: embedded || startupHandoff ? "" : startupParameters.get("access_token") || "",
   handoff: startupHandoff,
-  participantID: startupHandoff ? startupHandoffParticipant : getOrCreateParticipantID(),
+  participantID: embedded || startupHandoff ? startupHandoffParticipant : getOrCreateParticipantID(),
   editor: null,
   awareness: null,
   relay: null,
@@ -33411,7 +33418,39 @@ function renderTransportSummary() {
   const awarenessMode = state.awareness?.transportMode() || "-";
   transportModeEl.textContent = formatTransportSummary(syncMode, awarenessMode);
 }
+function requestEmbedReauthorization() {
+  setStatus("connecting", "Waiting for the host to reopen the editor\u2026");
+  if (window.parent !== window) {
+    window.parent.postMessage({ type: "grid-editor:reauthorize" }, "*");
+  } else {
+    setStatus("error", "Open this editor from its host page.");
+  }
+}
+function expireEmbeddedSession() {
+  const pendingChanges = state.relay?.pendingChanges > 0;
+  const text = pendingChanges ? state.relay.getText() : "";
+  window.clearInterval(state.tracePollTimer);
+  state.relay?.disconnect();
+  state.awareness?.disconnect();
+  state.editor?.destroy();
+  state.relay = null;
+  state.awareness = null;
+  state.editor = null;
+  state.remoteSession = null;
+  if (pendingChanges) {
+    const recovery = document.createElement("pre");
+    recovery.textContent = text;
+    editorRoot.replaceChildren(recovery);
+    setStatus("error", "Session expired. Copy your unsynced edits before reopening.");
+    return;
+  }
+  requestEmbedReauthorization();
+}
 async function bootDocument(documentID) {
+  if (embedded && (!state.handoff || !startupDocumentID || documentID !== startupDocumentID)) {
+    requestEmbedReauthorization();
+    return;
+  }
   setStatus("connecting", "connecting\u2026");
   state.documentID = documentID;
   state.metadata = normalizeMetadataRecord(documentID, {});
@@ -33462,6 +33501,9 @@ async function bootDocument(documentID) {
     capabilities: remoteSession?.capabilities || {}
   });
   state.remoteSession = remoteSession;
+  if (embedded) {
+    window.setTimeout(expireEmbeddedSession, Math.max(0, Date.parse(remoteSession.expires_at) - Date.now()));
+  }
   const editor = createEditor(
     editorRoot,
     awareness,
@@ -33518,7 +33560,9 @@ async function bootDocument(documentID) {
   });
   await relay.connect();
   state.tracePollTimer = window.setInterval(() => {
-    refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
+    if (!embedded) {
+      refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
+    }
     loadRelayState(basePath).then(async (latestRelayState) => {
       applyRelayState(latestRelayState);
       if ((latestRelayState.next_offset || 0) > state.relay.offset) {
@@ -33538,12 +33582,16 @@ async function bootDocument(documentID) {
   renderPeers(awareness.getStates());
   noteRecentParticipants(awareness.getStates());
   applyRelayState(relayState);
-  await refreshTrace(documentID);
-  await refreshMetadata(documentID);
-  await applySeedIfNeeded(documentID, relayState);
+  if (!embedded) {
+    await refreshTrace(documentID);
+    await refreshMetadata(documentID);
+    await applySeedIfNeeded(documentID, relayState);
+  }
   maybeBackfillSnapshot(relayState);
-  await refreshPublished(documentID);
-  await searchMetadataCatalog(false);
+  if (!embedded) {
+    await refreshPublished(documentID);
+    await searchMetadataCatalog(false);
+  }
   renderPreview();
   renderReview();
 }
@@ -33573,7 +33621,10 @@ function maybeBackfillSnapshot(relayState, forceCurrentReplica = false) {
   });
 }
 async function loadRelayState(basePath) {
-  const response = await fetch(`${basePath}/state`, { cache: "no-store" });
+  const response = await fetch(`${basePath}/state`, {
+    cache: "no-store",
+    headers: bearerHeaders(state.remoteSession?.capabilities?.sync)
+  });
   if (!response.ok) {
     throw new Error(`state GET failed: ${response.status}`);
   }
@@ -33615,7 +33666,9 @@ function renderReplicaConvergence(localReplicaCID = state.relay?.getReplicaCID()
   return true;
 }
 async function refreshTrace(documentID) {
-  const response = await fetch(`/api/local/documents/${encodeURIComponent(documentID)}/trace?limit=18`);
+  const response = await fetch(`/api/local/documents/${encodeURIComponent(documentID)}/trace?limit=18`, {
+    headers: bearerHeaders(state.remoteSession?.capabilities?.sync)
+  });
   if (!response.ok) {
     messageTraceEl.innerHTML = "";
     appendEmptyState(messageTraceEl, "PromiseGrid trace unavailable");
@@ -33803,7 +33856,9 @@ function renderReview() {
   renderComments();
 }
 async function refreshPublished(documentID) {
-  const response = await fetch(`/api/local/documents/${encodeURIComponent(documentID)}/published`);
+  const response = await fetch(`/api/local/documents/${encodeURIComponent(documentID)}/published`, {
+    headers: bearerHeaders(state.remoteSession?.capabilities?.sync)
+  });
   if (!response.ok) {
     publishedListEl.innerHTML = "";
     appendEmptyState(publishedListEl, "Published exchanges unavailable");
@@ -33814,7 +33869,9 @@ async function refreshPublished(documentID) {
   renderPublished(payload.published || []);
 }
 async function refreshMetadata(documentID) {
-  const response = await fetch(`/api/local/documents/${encodeURIComponent(documentID)}/metadata`);
+  const response = await fetch(`/api/local/documents/${encodeURIComponent(documentID)}/metadata`, {
+    headers: bearerHeaders(state.remoteSession?.capabilities?.sync)
+  });
   if (!response.ok) {
     state.metadata = normalizeMetadataRecord(documentID, {});
     applyMetadataToForm(state.metadata);
@@ -34600,7 +34657,30 @@ function showToast(message) {
   toastStackEl.appendChild(toast);
   window.setTimeout(() => toast.remove(), 3200);
 }
+function registerEmbeddedEvents() {
+  const actions = {
+    "search-button": openSearch,
+    "preview-button": togglePreview,
+    "split-button": toggleSplit,
+    "bold-button": () => applyFormat("bold"),
+    "italic-button": () => applyFormat("italic"),
+    "underline-button": () => applyFormat("underline")
+  };
+  for (const [id2, action] of Object.entries(actions)) {
+    const button = document.getElementById(id2);
+    preserveEditorSelectionOnMouseDown(button);
+    button.addEventListener("click", action);
+  }
+  document.getElementById("search-close").addEventListener("click", () => closeOverlay(searchPanel));
+  document.getElementById("find-next").addEventListener("click", () => runSearchReplace(false));
+  document.getElementById("replace-all").addEventListener("click", () => runSearchReplace(true));
+  document.getElementById("goto-line").addEventListener("click", gotoLine);
+}
 function registerEvents() {
+  if (embedded) {
+    registerEmbeddedEvents();
+    return;
+  }
   document.getElementById("open-doc").addEventListener("click", () => {
     bootDocument(docIDInput.value.trim() || "demo").catch((error) => setStatus("error", error.message));
   });

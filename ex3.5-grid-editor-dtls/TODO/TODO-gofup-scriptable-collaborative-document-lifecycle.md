@@ -41,6 +41,37 @@
 - Affects: Datatracker collaborative minutes views, existing role checks, and
   regression tests. Analysis: [TE-duful](../docs/thought-experiments/TE-duful-datatracker-minutes-authorization.md).
 
+### DI-bonub
+
+- ID: DI-bonub
+- Date: 2026-12-21 15:23:54 America/Los_Angeles
+- Status: active
+- Author: jj@thesalleys.com (JJ)
+- Decision: Use an editor-origin iframe served by Ex3.5 for the compact browser editor. Datatracker is the first host.
+- Intent: Keep the live editing workflow visually inside Datatracker and make the same editor surface reusable by another site.
+- Constraints: Reuse Ex3.5's document and collaboration behavior. Datatracker owns user authorization, minutes mapping, and review controls. Verify editor-origin access control for draft content in addition to the authorized handoff, browser typing, direct peer collaboration, and immutable Datatracker export. Test the same contract with a second minimal host.
+- Affects: Ex3.5 browser entry point and handoff, Datatracker's editor page, and browser integration tests. Route, session scope and renewal, and code and fixture paths remain open. Analysis: [TE-niduk](../docs/thought-experiments/TE-niduk-site-hosted-grid-editor.md).
+
+### DI-mukuf
+
+- ID: DI-mukuf
+- Date: 2026-12-21 15:25:42 America/Los_Angeles
+- Status: active
+- Author: jj@thesalleys.com (JJ)
+- Decision: Serve a compact Ex3.5 browser view at `/embed` on the editor
+  origin. Permit configured host origins to frame it. Authorize an embedded
+  browser session to read and edit its one draft and use presence.
+- Intent: Let an authorized Datatracker user collaborate from the Datatracker
+  page while giving another host the same generic editor entry point.
+- Constraints: An editor instance hosting embedded drafts must enforce read
+  authorization for those drafts across its browser-facing routes. A reload
+  or expired editor session requires a fresh authorized host handoff.
+  Datatracker controls review and export. The bootstrap credential stays
+  server-side per DI-sokor.
+- Affects: Ex3.5 embed route and frame policy, browser admission and renewal,
+  draft-bearing reads, Datatracker's host page, and browser verification.
+  Architecture: DI-bonub. Analysis: [TE-niduk](../docs/thought-experiments/TE-niduk-site-hosted-grid-editor.md).
+
 ## Scope
 
 Implement the generic requirements in

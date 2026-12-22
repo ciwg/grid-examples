@@ -907,3 +907,62 @@ body.focus-mode .editor-shell {
     flex-direction: column;
   }
 }
+
+/* Intent: Keep the embedded editor focused on one draft and leave document
+ * navigation and review controls to the host page. Source: DI-mukuf. */
+body[data-embedded="true"] {
+  background: var(--panel);
+}
+
+[data-embedded="true"] .layout {
+  display: block;
+  padding: 0;
+}
+
+[data-embedded="true"] .editor-shell {
+  min-height: 100vh;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+[data-embedded="true"] :is(.sidebar, .welcome-banner, .doc-tab-bar) {
+  display: none;
+}
+
+[data-embedded="true"] .toolbar {
+  flex-flow: row wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+
+[data-embedded="true"] .toolbar-group {
+  gap: 6px;
+}
+
+[data-embedded="true"] .toolbar-group > button:not(:is(
+  #search-button, #bold-button, #italic-button, #underline-button,
+  #preview-button, #split-button
+)),
+[data-embedded="true"] .toolbar-status > :not(#status, #autosave-indicator) {
+  display: none;
+}
+
+[data-embedded="true"] .toolbar-status {
+  display: flex;
+  justify-content: flex-start;
+}
+
+[data-embedded="true"] .toolbar-status > span {
+  white-space: normal;
+}
+
+[data-embedded="true"] .editor-stage {
+  gap: 12px;
+  padding: 12px;
+}
+
+[data-embedded="true"] .editor-root {
+  min-height: 20rem;
+}

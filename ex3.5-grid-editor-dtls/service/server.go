@@ -18,6 +18,7 @@ import (
 type Server struct {
 	app              *App
 	browserTransport string
+	frameAncestors   string
 
 	mu                   sync.Mutex
 	syncSubscribers      map[string]map[chan struct{}]struct{}
@@ -44,9 +45,35 @@ func NewServerWithBrowserTransport(app *App, browserTransport string) *Server {
 	return server
 }
 
+// NewServerWithEmbedding enables host framing and requires document-scoped
+// browser access throughout the instance. Source: DI-bonub; DI-mukuf.
+func NewServerWithEmbedding(app *App, browserTransport string, embedParentOrigins []string) (*Server, error) {
+	for _, origin := range embedParentOrigins {
+		parsed, err := url.Parse(origin)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") ||
+			parsed.Hostname() == "" || parsed.User != nil || parsed.Path != "" ||
+			parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" ||
+			strings.ContainsAny(origin, "*#;,\"' \t\r\n") {
+			return nil, fmt.Errorf("embed parent must be an exact HTTP or HTTPS origin")
+		}
+	}
+	server := NewServerWithBrowserTransport(app, browserTransport)
+	if len(embedParentOrigins) != 0 {
+		server.frameAncestors = "frame-ancestors " + strings.Join(embedParentOrigins, " ")
+	}
+	return server, nil
+}
+
+func (server *Server) allowsLocalBrowserAccess(request *http.Request) bool {
+	// Intent: Hosted drafts require admission even when a local reverse
+	// proxy forwards browser requests from loopback. Source: DI-mukuf.
+	return server.frameAncestors == "" && requestIsLoopback(request)
+}
+
 func (server *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", server.handleIndex)
+	mux.HandleFunc("/embed", server.handleIndex)
 	mux.HandleFunc("/app.js", server.handleAppJS)
 	mux.HandleFunc("/style.css", server.handleStyleCSS)
 	mux.HandleFunc("/api/meta", server.handleMeta)
@@ -63,13 +90,20 @@ func (server *Server) Handler() http.Handler {
 }
 
 func (server *Server) handleIndex(writer http.ResponseWriter, request *http.Request) {
-	if request.URL.Path != "/" {
+	embedded := request.URL.Path == "/embed"
+	if (!embedded && request.URL.Path != "/") || (embedded && server.frameAncestors == "") {
 		http.NotFound(writer, request)
 		return
 	}
+	if embedded {
+		writer.Header().Set("Content-Security-Policy", server.frameAncestors)
+		writer.Header().Set("Referrer-Policy", "no-referrer")
+	} else if server.frameAncestors != "" {
+		writer.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+	}
 	setStaticAssetHeaders(writer)
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	indexHTML := bytes.Replace(web.MustRead("index.html"), []byte("</head>"), []byte(`<script>window.__GRID_BROWSER_TRANSPORT__=`+fmt.Sprintf("%q", server.browserTransport)+`;</script></head>`), 1)
+	indexHTML := bytes.Replace(web.MustRead("index.html"), []byte("</head>"), []byte(`<script>window.__GRID_BROWSER_TRANSPORT__=`+fmt.Sprintf("%q;window.__GRID_EMBEDDED__=%t", server.browserTransport, embedded)+`;</script></head>`), 1)
 	if _, err := writer.Write(indexHTML); err != nil {
 		http.Error(writer, err.Error(), http.StatusInternalServerError)
 	}
@@ -195,12 +229,22 @@ func (server *Server) handleBrowserHandoffs(writer http.ResponseWriter, request 
 		DocumentID       string `json:"document_id"`
 		ParticipantID    string `json:"participant_id"`
 		ExpiresInSeconds int    `json:"expires_in_seconds"`
+		View             string `json:"view"`
 	}
 	if err := decodeJSONBody(writer, request, &payload); err != nil {
 		http.Error(writer, "invalid browser handoff request", http.StatusBadRequest)
 		return
 	}
-	handoff, err := server.app.CreateBrowserHandoff(BrowserHandoffRequest{DocumentID: payload.DocumentID, ParticipantID: payload.ParticipantID, ExpiresInSeconds: payload.ExpiresInSeconds})
+	if payload.View == browserHandoffViewEmbed && server.frameAncestors == "" {
+		http.Error(writer, "embedded editor is disabled", http.StatusBadRequest)
+		return
+	}
+	handoff, err := server.app.CreateBrowserHandoff(BrowserHandoffRequest{
+		DocumentID:       payload.DocumentID,
+		ParticipantID:    payload.ParticipantID,
+		ExpiresInSeconds: payload.ExpiresInSeconds,
+		View:             payload.View,
+	})
 	if err != nil {
 		status := http.StatusBadRequest
 		if err.Error() == "document not found" {
@@ -216,10 +260,14 @@ func (server *Server) handleBrowserHandoffs(writer http.ResponseWriter, request 
 	query.Set("doc", handoff.DocumentID)
 	query.Set("handoff", handoff.Token)
 	query.Set("participant_id", handoff.ParticipantID)
+	path := "/"
+	if handoff.View == browserHandoffViewEmbed {
+		path = "/embed"
+	}
 	writeJSON(writer, http.StatusCreated, map[string]any{
 		"document_id": handoff.DocumentID, "participant_id": handoff.ParticipantID,
 		"expires_at":  handoff.ExpiresAt,
-		"handoff_url": requestBaseURL(request) + "/?" + query.Encode(),
+		"handoff_url": requestBaseURL(request) + path + "?" + query.Encode(),
 	})
 }
 
@@ -332,7 +380,7 @@ func (server *Server) handleSnapshotAPI(writer http.ResponseWriter, request *htt
 // boundary while allowing DataTracker-authorized actors to use short-lived,
 // participant-bound lifecycle capabilities. Source: DI-gofup.
 func (server *Server) requireDocumentLifecycleMutation(request *http.Request, documentID string) error {
-	if requestIsLoopback(request) {
+	if server.allowsLocalBrowserAccess(request) {
 		return nil
 	}
 	participantID := request.Header.Get("X-Grid-Participant-ID")
@@ -365,7 +413,7 @@ func (server *Server) recordDocumentLifecycleAdmissionError(cause error) error {
 // boundary to generic discovery and immutable export as to lifecycle writes.
 // Source: DI-gofup.
 func (server *Server) requireDocumentLifecycleRead(request *http.Request) error {
-	if requestIsLoopback(request) {
+	if server.allowsLocalBrowserAccess(request) {
 		return nil
 	}
 	participantID := request.Header.Get("X-Grid-Participant-ID")
@@ -383,6 +431,12 @@ func (server *Server) requireDocumentLifecycleRead(request *http.Request) error 
 }
 
 func (server *Server) handlePeerMessages(writer http.ResponseWriter, request *http.Request) {
+	// Intent: Public relay-wide feeds and catalogs lack document scope.
+	// Hosted drafts are carried through authenticated document routes. Source: DI-mukuf.
+	if server.frameAncestors != "" {
+		http.NotFound(writer, request)
+		return
+	}
 	switch request.Method {
 	case http.MethodGet:
 		since := uint64(0)
@@ -435,6 +489,23 @@ func (server *Server) handleLocalDocument(writer http.ResponseWriter, request *h
 		return
 	}
 	action := parts[1]
+	if server.frameAncestors != "" && request.Method == http.MethodGet {
+		// Intent: The frame and standalone URLs share the same editor data.
+		// Authenticate draft-bearing reads even outside the frame. Source: DI-mukuf.
+		var protocolCID string
+		switch action {
+		case "state", "sync", "trace", "metadata", "published":
+			protocolCID = server.app.documentPCID.String()
+		case "awareness":
+			protocolCID = server.app.awarenessPCID.String()
+		}
+		if protocolCID != "" {
+			if _, err := server.verifyMutationCapability(bearerToken(request), "", documentID, protocolCID, "mutate"); err != nil {
+				http.Error(writer, "browser draft access denied", http.StatusForbidden)
+				return
+			}
+		}
+	}
 	switch action {
 	case "state":
 		if request.Method != http.MethodGet {
@@ -485,6 +556,12 @@ func (server *Server) handleLocalDocument(writer http.ResponseWriter, request *h
 }
 
 func (server *Server) handleMetadataSearch(writer http.ResponseWriter, request *http.Request) {
+	// Intent: Public relay-wide feeds and catalogs lack document scope.
+	// Hosted drafts are carried through authenticated document routes. Source: DI-mukuf.
+	if server.frameAncestors != "" {
+		http.NotFound(writer, request)
+		return
+	}
 	if request.Method != http.MethodGet {
 		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -867,7 +944,7 @@ func (server *Server) requireMutationAccess(request *http.Request, participantID
 	// short-lived relay-signed capability for non-loopback mutation, so ex3 can
 	// run across machines without exposing an unauthenticated signer. Source:
 	// DI-povip
-	if requestIsLoopback(request) {
+	if server.allowsLocalBrowserAccess(request) {
 		return nil
 	}
 	if participantID == "" {
@@ -914,7 +991,7 @@ func (server *Server) requireSessionBootstrap(request *http.Request) error {
 	// mutation traffic by using it only for remote session bootstrap, while
 	// allowing loopback clients to keep the old zero-config local path. Source:
 	// DI-povip
-	if requestIsLoopback(request) {
+	if server.allowsLocalBrowserAccess(request) {
 		return nil
 	}
 	if !server.app.RemoteAccessEnabled() {
@@ -927,7 +1004,7 @@ func (server *Server) requireSessionBootstrap(request *http.Request) error {
 	if server.app.ValidateRemoteAccessToken(request.Header.Get("X-Grid-Access-Token")) {
 		return nil
 	}
-	if server.app.ValidateRemoteAccessToken(request.URL.Query().Get("access_token")) {
+	if server.frameAncestors == "" && server.app.ValidateRemoteAccessToken(request.URL.Query().Get("access_token")) {
 		return nil
 	}
 	err := fmt.Errorf("remote session bootstrap requires X-Grid-Access-Token")
