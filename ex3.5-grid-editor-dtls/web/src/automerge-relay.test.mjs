@@ -12,6 +12,102 @@ if (!globalThis.window.atob) {
   globalThis.window.atob = (value) => Buffer.from(value, "base64").toString("binary");
 }
 
+test("failed writes remain pending and drain in creation order after reconciliation", async () => {
+  const { AutomergeRelayClient } = await import("./automerge-relay.js");
+  const client = new AutomergeRelayClient({ basePath: "/api/local/documents/demo", participantID: "alice", documentID: "demo" });
+  client.initialSyncReady = true;
+  const requests = [];
+  const feed = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    if (init.method !== "POST") {
+      return { ok: true, json: async () => ({ messages: feed, next_offset: feed.length }) };
+    }
+    const payload = JSON.parse(init.body);
+    requests.push(payload);
+    if (requests.length === 1) {
+      throw new TypeError("network failed before append");
+    }
+    const record = { participant_id: payload.participant_id, message_base64: payload.message_base64, envelope_cid: `receipt-${requests.length}` };
+    feed.push(record);
+    return { ok: true, json: async () => record };
+  };
+  try {
+    client.replaceText("first");
+    await new Promise(setImmediate);
+    client.replaceText("first and second");
+    assert.equal(client.pendingChanges, 2);
+    assert.equal(feed.length, 0);
+    const [first, second] = client.pendingSyncChanges;
+    assert.equal(client.acknowledgeSyncChange({ participant_id: "alice", message_base64: second.messageBase64, envelope_cid: "unrelated" }), false);
+    first.retryAt = Date.now() - 1;
+    await client.reconcile();
+    await client.reconcile();
+    assert.deepEqual(requests.map((request) => request.message_base64), [first.messageBase64, first.messageBase64, second.messageBase64]);
+    assert.equal(client.pendingChanges, 0);
+    for (const retry of requests.slice(1)) {
+      assert.equal("replica_base64" in retry, false);
+      assert.equal("text_base64" in retry, false);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("a matching feed receipt recovers a lost acknowledgment without a second send", async () => {
+  const { AutomergeRelayClient } = await import("./automerge-relay.js");
+  const client = new AutomergeRelayClient({ basePath: "/api/local/documents/demo", participantID: "alice", documentID: "demo" });
+  client.initialSyncReady = true;
+  let record;
+  let writes = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    if (init.method === "POST") {
+      writes++;
+      const payload = JSON.parse(init.body);
+      record = { participant_id: "alice", message_base64: payload.message_base64, envelope_cid: "first-receipt" };
+      throw new TypeError("response lost after append");
+    }
+    return { ok: true, json: async () => ({ messages: [record], next_offset: 1 }) };
+  };
+  try {
+    client.replaceText("already accepted");
+    await new Promise(setImmediate);
+    assert.equal(client.pendingChanges, 1);
+    await client.reconcile();
+    assert.equal(client.pendingChanges, 0);
+    assert.equal(writes, 1);
+    assert.equal(client.getText(), "already accepted");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("an expired grant pauses sends and preserves the pending edit", async () => {
+  const { AutomergeRelayClient } = await import("./automerge-relay.js");
+  const client = new AutomergeRelayClient({ basePath: "/api/local/documents/demo", participantID: "alice", documentID: "demo" });
+  client.initialSyncReady = true;
+  let writes = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    if (init.method === "POST") {
+      writes++;
+      return { ok: false, status: 403 };
+    }
+    return { ok: true, json: async () => ({ messages: [] }) };
+  };
+  try {
+    client.replaceText("still pending");
+    await new Promise(setImmediate);
+    await client.reconcile();
+    assert.equal(writes, 1);
+    assert.equal(client.pendingChanges, 1);
+    assert.equal(client.getText(), "still pending");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("primeFromRelayState hydrates browser replica from relay snapshot", async () => {
   const { AutomergeRelayClient } = await import("./automerge-relay.js");
   const source = new AutomergeRelayClient({

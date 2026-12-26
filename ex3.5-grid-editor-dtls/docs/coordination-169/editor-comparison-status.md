@@ -1,6 +1,6 @@
 # Stream B editor comparison
 
-**Status:** Ready for coordinator review. This report covers 26-09 TODO 169 Stream B and 26-09 TODO 167. The findings are from automated experiments in isolated services.
+**Status:** DI-mafan implemented and verified for open-tab reconnect to the local relay. Full-suite direct-DTLS qualification remains open. This report covers 26-09 TODO 169 Stream B and 26-09 TODO 167. The findings are from automated experiments in isolated services.
 
 ## Baseline
 
@@ -107,4 +107,53 @@ accepted feed replay failed (5 records): "Shared paragraph A-ONLINE B-ONLINE A-S
 
 Both existing headless checks for startup and editing after a review snapshot passed. With the opt-in variable unset the reconnect regression is skipped. Its test workspace `/tmp/jj169b-reconnect.znXdZO` was removed. 26-09 TODO 167 remains open. Product implementation and Datatracker were outside the regression change.
 
-Next: Record the reconnect retry and acknowledgment design for decision framing.
+The next step at that checkpoint was to record the reconnect retry and acknowledgment design for decision framing.
+
+## DI-mafan implementation and verification
+
+[DI-mafan](../../TODO/TODO-gofup-scriptable-collaborative-document-lifecycle.md#di-mafan) records the approved Alternative 2 from [TE-rozoj](../thought-experiments/TE-rozoj-editor-reconnect-retry.md). The browser retains exact Automerge changes in creation order for the open tab and clears a change when a matching accepted receipt or feed record arrives. The authorized local relay atomically returns the first receipt for an exact retry, including after restart. Recovery sends omit snapshots. A reopened browser loads the older accepted snapshot and replays the accepted suffix. This delivery covers Ex3.5's open-tab local-relay path. The 26-09 coordination update is recorded separately in `d4f35ad`.
+
+### Passing checks
+
+Run these commands from `ex3.5-grid-editor-dtls`. The isolated verification directory supplied temporary browser profiles, relay state, and caches. The commands below omit those machine-specific environment paths.
+
+```sh
+GRID_EDITOR_RECONNECT_PROOF=1 go test ./service \
+  -run '^(TestHeadlessBrowsers(ReplayOfflineEditsIntoAcceptedFeed|RecoverFromOlderSnapshotAfterRelayRestart)|TestPostSyncReturnsFirstLocalReceiptAcrossRetryAndRestart)$' \
+  -count=1 -v -timeout=90s
+npm --prefix web test
+npm --prefix web run build
+go test ./... -skip 'DirectDTLS|TestDTLSSendReturnsPeerReceipt'
+go vet ./...
+errcheck ./...
+git diff --check
+```
+
+- The reconnect regression passed. Both browsers and independent replay of seven accepted records returned exactly this text. Bob's two offline submissions each had one accepted record.
+
+  ```text
+  Shared paragraph A-ONLINE B-ONLINE A-SAME B-SAME
+  Alice section A-SEPARATE
+  Bob section B-SEPARATE
+  ```
+
+- The restart regression passed in a separate fixture. Both browsers and the full accepted-feed replay agreed before restart. Both reopened browsers started at snapshot cursor 17 and recovered four later accepted changes. One browser used a fresh profile.
+- The relay test passed with eight concurrent submissions of the same change. A retry after restart returned the original receipt and preserved the newer snapshot. The 99 browser unit tests passed, including failed sends, lost acknowledgments, causal drain, and an expired grant.
+- The scoped Go suite, browser bundle build, `go vet`, `errcheck`, and diff check exited 0. A three-iteration focused batch passed the first two iterations and reached its 90-second overall limit during the third. The final single-iteration command above then passed all three tests.
+- Decision compliance, comment preservation, and DI provenance passed for the approved local-relay scope. The approved `/tmp/jj169b-retry.*` verification directory was removed after the run.
+
+### Full Go suite remains failing
+
+The initial `go test ./...` run failed in direct-DTLS checks. A full rerun with `go test ./... -count=1 -timeout=90s` reported:
+
+| Test | Result |
+| --- | --- |
+| `TestHeadlessBrowserOpensImportedDocumentAfterDirectDTLSDelivery` | One direct-DTLS sync message received, at least two expected. |
+| `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` | One direct-DTLS sync message received, at least two expected. |
+| `TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS` | Chrome direct-DTLS session exceeded its context deadline. |
+| `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` | Receiver restart could not bind its loopback UDP address because it was already in use. |
+| `TestHeadlessBrowserLateJoinRendersSharedText` | Listed as running when the service test process hit the 90-second suite timeout. |
+
+The initial run also reported a UDP bind failure in `TestDirectDTLSRetriesAfterLossAndReceiverRestart` and `send: read direct peer receipt: EOF` in `TestDTLSSendReturnsPeerReceipt`. Only the receipt EOF reproduced on the unchanged baseline `3633a67`. The isolated baseline rerun of the direct-DTLS import test passed. The baseline did not establish the cause or prior status of the other failures or the full-suite timeout.
+
+Next: Review the pushed local-relay delivery under 26-09 TODO 167. Track broader direct-DTLS qualification separately.

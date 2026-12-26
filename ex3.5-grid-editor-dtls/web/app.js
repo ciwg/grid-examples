@@ -31853,7 +31853,11 @@ var AutomergeRelayClient = class {
     this.socket = null;
     this.seenEnvelopes = /* @__PURE__ */ new Set();
     this.connected = false;
-    this.pendingChanges = 0;
+    this.pendingSyncChanges = [];
+    this.syncInFlight = false;
+    this.syncRecovering = false;
+    this.syncRetryBlocked = false;
+    this.syncReconciliation = null;
     this.transport = "polling";
     this.capabilities = options.capabilities || {};
     this.initialSyncReady = false;
@@ -31870,6 +31874,9 @@ var AutomergeRelayClient = class {
   }
   getText() {
     return this.doc.content?.toString() || "";
+  }
+  get pendingChanges() {
+    return this.pendingSyncChanges.length;
   }
   getReplicaCID() {
     return bytesToBase64(save(this.doc)).slice(0, 16);
@@ -31990,6 +31997,7 @@ var AutomergeRelayClient = class {
       socket.addEventListener("close", () => {
         this.connected = false;
         this.socket = null;
+        this.syncRecovering = true;
         this.emitStatus("disconnected", "sync websocket closed");
       });
     });
@@ -32024,6 +32032,7 @@ var AutomergeRelayClient = class {
       socket.addEventListener("close", () => {
         this.connected = false;
         this.socket = null;
+        this.syncRecovering = true;
         this.emitStatus("disconnected", "sync webrtc channel closed");
       });
     });
@@ -32040,12 +32049,20 @@ var AutomergeRelayClient = class {
     this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
   }
   async poll() {
-    await this.fetchSyncFeed(this.offset);
-    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+    await this.reconcile();
   }
   async reconcile() {
-    await this.fetchSyncFeed(this.offset);
-    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+    if (!this.syncReconciliation) {
+      this.syncReconciliation = this.fetchSyncFeed(this.offset).then(async () => {
+        if (!this.syncRetryBlocked) {
+          this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+          await this.drainPendingSyncChanges(true);
+        }
+      }).finally(() => {
+        this.syncReconciliation = null;
+      });
+    }
+    await this.syncReconciliation;
   }
   async fetchSyncFeed(startOffset) {
     let cursor = startOffset;
@@ -32054,13 +32071,16 @@ var AutomergeRelayClient = class {
         headers: bearerHeaders(this.capabilities.sync)
       });
       if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          this.syncRetryBlocked = true;
+        }
         throw new Error(`sync GET failed: ${response.status}`);
       }
       this.connected = true;
       const payload = await response.json();
       for (const record of payload.messages || []) {
         this.seenEnvelopes.add(record.envelope_cid);
-        if (record.participant_id === this.participantID) {
+        if (this.acknowledgeSyncChange(record)) {
           continue;
         }
         if (record.recipient_id && record.recipient_id !== this.participantID) {
@@ -32098,13 +32118,9 @@ var AutomergeRelayClient = class {
     this.setDoc(nextDoc);
     const change2 = getLastLocalChange(nextDoc);
     if (change2) {
-      this.pendingChanges += 1;
+      this.pendingSyncChanges.push({ messageBase64: bytesToBase64(change2), retryAt: 0 });
       this.emitStatus("unsynced");
-      this.postChange(change2).catch((error) => {
-        this.pendingChanges = Math.max(0, this.pendingChanges - 1);
-        this.emitStatus("error", error.message);
-        this.emit("error", error);
-      });
+      void this.drainPendingSyncChanges();
     }
   }
   flushQueuedUpdate() {
@@ -32179,20 +32195,58 @@ var AutomergeRelayClient = class {
       this.emit("document", this.getText());
     }
   }
-  async postChange(change2) {
-    const replicaBase64 = bytesToBase64(this.getReplicaBytes());
-    const textBase64 = bytesToBase64(new TextEncoder().encode(this.getText()));
-    if (isLiveConnectionOpen(this.socket)) {
-      this.socket.send(JSON.stringify({
-        type: "post-sync",
-        participant_id: this.participantID,
-        recipient_id: "",
-        message_base64: bytesToBase64(change2),
-        text_base64: textBase64,
-        replica_base64: replicaBase64,
-        embodiment: "browser"
-      }));
+  acknowledgeSyncChange(record) {
+    const pending = this.pendingSyncChanges[0];
+    if (!pending || record?.participant_id !== this.participantID || record.recipient_id || !record.envelope_cid || record.message_base64 !== pending.messageBase64) {
+      return false;
+    }
+    this.pendingSyncChanges.shift();
+    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+    return true;
+  }
+  async drainPendingSyncChanges(feedChecked = false) {
+    const pending = this.pendingSyncChanges[0];
+    if (!pending || !this.initialSyncReady || this.syncInFlight || this.syncRetryBlocked) {
       return;
+    }
+    const live = isLiveConnectionOpen(this.socket);
+    const recovery = this.syncRecovering || pending.retryAt !== 0 || !live && this.transport !== "polling";
+    if (recovery && (!feedChecked || Date.now() < pending.retryAt)) {
+      return;
+    }
+    this.syncRecovering = recovery;
+    this.syncInFlight = true;
+    pending.retryAt = Date.now() + 1500;
+    try {
+      const record = await this.postChange(pending.messageBase64, recovery);
+      if (record && this.pendingSyncChanges[0] === pending && !this.acknowledgeSyncChange(record)) {
+        throw new Error("sync response did not acknowledge the pending change");
+      }
+    } catch (error) {
+      this.syncRecovering = true;
+      this.emitStatus("error", error.message);
+      this.emit("error", error);
+    } finally {
+      this.syncInFlight = false;
+    }
+    if (this.pendingSyncChanges[0] !== pending) {
+      await this.drainPendingSyncChanges();
+    }
+  }
+  async postChange(messageBase64, recovery) {
+    const payload = {
+      participant_id: this.participantID,
+      recipient_id: "",
+      message_base64: messageBase64,
+      embodiment: "browser"
+    };
+    if (!recovery && this.pendingChanges === 1) {
+      payload.text_base64 = bytesToBase64(new TextEncoder().encode(this.getText()));
+      payload.replica_base64 = bytesToBase64(this.getReplicaBytes());
+    }
+    if (!recovery && isLiveConnectionOpen(this.socket)) {
+      this.socket.send(JSON.stringify({ type: "post-sync", ...payload }));
+      return null;
     }
     const response = await fetch(`${this.basePath}/sync`, {
       method: "POST",
@@ -32200,20 +32254,16 @@ var AutomergeRelayClient = class {
         "Content-Type": "application/json",
         ...bearerHeaders(this.capabilities.sync)
       },
-      body: JSON.stringify({
-        participant_id: this.participantID,
-        recipient_id: "",
-        message_base64: bytesToBase64(change2),
-        text_base64: textBase64,
-        replica_base64: replicaBase64,
-        embodiment: "browser"
-      })
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5e3)
     });
     if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        this.syncRetryBlocked = true;
+      }
       throw new Error(`sync POST failed: ${response.status}`);
     }
-    this.pendingChanges = Math.max(0, this.pendingChanges - 1);
-    this.emitStatus("ready");
+    return response.json();
   }
   setDoc(nextDoc) {
     this.doc = ensureDocument(nextDoc);
@@ -32223,7 +32273,7 @@ var AutomergeRelayClient = class {
     if (message.type === "sync-feed") {
       for (const record of message.messages || []) {
         this.seenEnvelopes.add(record.envelope_cid);
-        if (record.participant_id === this.participantID) {
+        if (this.acknowledgeSyncChange(record)) {
           continue;
         }
         if (record.recipient_id && record.recipient_id !== this.participantID) {
@@ -32236,11 +32286,13 @@ var AutomergeRelayClient = class {
         this.offset = nextOffset;
       }
       this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+      void this.drainPendingSyncChanges();
       return;
     }
     if (message.type === "sync-posted") {
-      this.pendingChanges = Math.max(0, this.pendingChanges - 1);
-      this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+      if (this.acknowledgeSyncChange(message.record)) {
+        void this.drainPendingSyncChanges();
+      }
       return;
     }
     if (message.type === "sync-ready") {
@@ -33567,9 +33619,12 @@ async function bootDocument(documentID) {
       refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
     }
     loadRelayState(basePath).then(async (latestRelayState) => {
+      if (state.relay !== relay) {
+        return;
+      }
       applyRelayState(latestRelayState);
-      if ((latestRelayState.next_offset || 0) > state.relay.offset) {
-        await state.relay.reconcile();
+      if ((latestRelayState.next_offset || 0) > relay.offset || relay.pendingChanges > 0) {
+        await relay.reconcile();
       }
     }).catch((error) => showToast(`relay state refresh failed: ${error.message}`));
   }, 350);
@@ -33610,6 +33665,9 @@ async function applySeedIfNeeded(documentID, relayState) {
   registry.touchEdited(documentID);
 }
 function maybeBackfillSnapshot(relayState, forceCurrentReplica = false) {
+  if (relayState.snapshot_present && !state.relay.initialSyncReady || state.relay.pendingChanges > 0 || state.relay.syncRecovering) {
+    return;
+  }
   if (!forceCurrentReplica && relayState.snapshot_present || state.relay.getText() === "") {
     return;
   }

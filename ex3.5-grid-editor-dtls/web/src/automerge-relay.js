@@ -17,7 +17,13 @@ export class AutomergeRelayClient {
     this.socket = null;
     this.seenEnvelopes = new Set();
     this.connected = false;
-    this.pendingChanges = 0;
+    // Intent: Keep each exact local change until the relay accepts it, even
+    // when the current transport fails. The queue lives in this tab. Source: DI-mafan.
+    this.pendingSyncChanges = [];
+    this.syncInFlight = false;
+    this.syncRecovering = false;
+    this.syncRetryBlocked = false;
+    this.syncReconciliation = null;
     this.transport = "polling";
     this.capabilities = options.capabilities || {};
     this.initialSyncReady = false;
@@ -37,6 +43,10 @@ export class AutomergeRelayClient {
 
   getText() {
     return this.doc.content?.toString() || "";
+  }
+
+  get pendingChanges() {
+    return this.pendingSyncChanges.length;
   }
 
   getReplicaCID() {
@@ -177,6 +187,7 @@ export class AutomergeRelayClient {
       socket.addEventListener("close", () => {
         this.connected = false;
         this.socket = null;
+        this.syncRecovering = true;
         this.emitStatus("disconnected", "sync websocket closed");
       });
     });
@@ -212,6 +223,7 @@ export class AutomergeRelayClient {
       socket.addEventListener("close", () => {
         this.connected = false;
         this.socket = null;
+        this.syncRecovering = true;
         this.emitStatus("disconnected", "sync webrtc channel closed");
       });
     });
@@ -233,8 +245,7 @@ export class AutomergeRelayClient {
   }
 
   async poll() {
-    await this.fetchSyncFeed(this.offset);
-    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+    await this.reconcile();
   }
 
   async reconcile() {
@@ -242,8 +253,19 @@ export class AutomergeRelayClient {
     // a direct-DTLS node can ingest a peer envelope after that channel's last
     // push. Replay the node's signed local feed from the browser cursor so a
     // missed push cannot leave a visible editor permanently stale. Source: DI-pirov.
-    await this.fetchSyncFeed(this.offset);
-    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+    if (!this.syncReconciliation) {
+      // Intent: Reconcile acceptance before retrying an ambiguous submission.
+      // Share that work across overlapping refresh ticks. Source: DI-mafan.
+      this.syncReconciliation = this.fetchSyncFeed(this.offset).then(async () => {
+        if (!this.syncRetryBlocked) {
+          this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+          await this.drainPendingSyncChanges(true);
+        }
+      }).finally(() => {
+        this.syncReconciliation = null;
+      });
+    }
+    await this.syncReconciliation;
   }
 
   async fetchSyncFeed(startOffset) {
@@ -258,16 +280,19 @@ export class AutomergeRelayClient {
         headers: bearerHeaders(this.capabilities.sync),
       });
       if (!response.ok) {
+        if (response.status === 401 || response.status === 403) {
+          this.syncRetryBlocked = true;
+        }
         throw new Error(`sync GET failed: ${response.status}`);
       }
       this.connected = true;
       const payload = await response.json();
       for (const record of payload.messages || []) {
         this.seenEnvelopes.add(record.envelope_cid);
-        // Intent: Keep the relay feed peer-oriented so the browser replica does
-        // not re-apply its own signed sync messages after they round-trip through
-        // the relay. Source: DI-ramuv; DI-zegov
-        if (record.participant_id === this.participantID) {
+        // Intent: Skip a matched local change already in this replica. Replay
+        // other accepted changes even for this participant because a reopened
+        // tab may have loaded an older snapshot. Source: DI-mafan; DI-ramuv; DI-zegov.
+        if (this.acknowledgeSyncChange(record)) {
           continue;
         }
         if (record.recipient_id && record.recipient_id !== this.participantID) {
@@ -312,13 +337,9 @@ export class AutomergeRelayClient {
     this.setDoc(nextDoc);
     const change = Automerge.getLastLocalChange(nextDoc);
     if (change) {
-      this.pendingChanges += 1;
+      this.pendingSyncChanges.push({ messageBase64: bytesToBase64(change), retryAt: 0 });
       this.emitStatus("unsynced");
-      this.postChange(change).catch((error) => {
-        this.pendingChanges = Math.max(0, this.pendingChanges - 1);
-        this.emitStatus("error", error.message);
-        this.emit("error", error);
-      });
+      void this.drainPendingSyncChanges();
     }
   }
 
@@ -399,20 +420,67 @@ export class AutomergeRelayClient {
     }
   }
 
-  async postChange(change) {
-    const replicaBase64 = bytesToBase64(this.getReplicaBytes());
-    const textBase64 = bytesToBase64(new TextEncoder().encode(this.getText()));
-    if (isLiveConnectionOpen(this.socket)) {
-      this.socket.send(JSON.stringify({
-        type: "post-sync",
-        participant_id: this.participantID,
-        recipient_id: "",
-        message_base64: bytesToBase64(change),
-        text_base64: textBase64,
-        replica_base64: replicaBase64,
-        embodiment: "browser",
-      }));
+  acknowledgeSyncChange(record) {
+    const pending = this.pendingSyncChanges[0];
+    if (!pending || record?.participant_id !== this.participantID || record.recipient_id ||
+        !record.envelope_cid || record.message_base64 !== pending.messageBase64) {
+      return false;
+    }
+    this.pendingSyncChanges.shift();
+    this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+    return true;
+  }
+
+  async drainPendingSyncChanges(feedChecked = false) {
+    const pending = this.pendingSyncChanges[0];
+    if (!pending || !this.initialSyncReady || this.syncInFlight || this.syncRetryBlocked) {
       return;
+    }
+    const live = isLiveConnectionOpen(this.socket);
+    const recovery = this.syncRecovering || pending.retryAt !== 0 || (!live && this.transport !== "polling");
+    if (recovery && (!feedChecked || Date.now() < pending.retryAt)) {
+      return;
+    }
+    // Intent: Serialize local changes until acceptance. When live delivery is
+    // uncertain, retry through HTTP after a feed check. Source: DI-mafan.
+    this.syncRecovering = recovery;
+    this.syncInFlight = true;
+    pending.retryAt = Date.now() + 1500;
+    try {
+      const record = await this.postChange(pending.messageBase64, recovery);
+      if (record && this.pendingSyncChanges[0] === pending && !this.acknowledgeSyncChange(record)) {
+        throw new Error("sync response did not acknowledge the pending change");
+      }
+    } catch (error) {
+      // Intent: Surface relay write failures while retaining the edit for
+      // reconciliation or a valid retry. Source: DI-rabod; DI-mafan.
+      this.syncRecovering = true;
+      this.emitStatus("error", error.message);
+      this.emit("error", error);
+    } finally {
+      this.syncInFlight = false;
+    }
+    if (this.pendingSyncChanges[0] !== pending) {
+      await this.drainPendingSyncChanges();
+    }
+  }
+
+  async postChange(messageBase64, recovery) {
+    const payload = {
+      participant_id: this.participantID,
+      recipient_id: "",
+      message_base64: messageBase64,
+      embodiment: "browser",
+    };
+    // Intent: Recovery only submits change bytes. Ordinary sends cannot
+    // publish a replica containing later queued edits. Source: DI-mafan.
+    if (!recovery && this.pendingChanges === 1) {
+      payload.text_base64 = bytesToBase64(new TextEncoder().encode(this.getText()));
+      payload.replica_base64 = bytesToBase64(this.getReplicaBytes());
+    }
+    if (!recovery && isLiveConnectionOpen(this.socket)) {
+      this.socket.send(JSON.stringify({ type: "post-sync", ...payload }));
+      return null;
     }
     const response = await fetch(`${this.basePath}/sync`, {
       method: "POST",
@@ -420,22 +488,18 @@ export class AutomergeRelayClient {
         "Content-Type": "application/json",
         ...bearerHeaders(this.capabilities.sync),
       },
-      body: JSON.stringify({
-        participant_id: this.participantID,
-        recipient_id: "",
-        message_base64: bytesToBase64(change),
-        text_base64: textBase64,
-        replica_base64: replicaBase64,
-        embodiment: "browser",
-      }),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(5000),
     });
     if (!response.ok) {
       // Intent: Surface rejected relay writes to the browser UI instead of
       // failing silently after a local editor update. Source: DI-rabod
+      if (response.status === 401 || response.status === 403) {
+        this.syncRetryBlocked = true;
+      }
       throw new Error(`sync POST failed: ${response.status}`);
     }
-    this.pendingChanges = Math.max(0, this.pendingChanges - 1);
-    this.emitStatus("ready");
+    return response.json();
   }
 
   setDoc(nextDoc) {
@@ -447,7 +511,7 @@ export class AutomergeRelayClient {
     if (message.type === "sync-feed") {
       for (const record of message.messages || []) {
         this.seenEnvelopes.add(record.envelope_cid);
-        if (record.participant_id === this.participantID) {
+        if (this.acknowledgeSyncChange(record)) {
           continue;
         }
         if (record.recipient_id && record.recipient_id !== this.participantID) {
@@ -460,11 +524,13 @@ export class AutomergeRelayClient {
         this.offset = nextOffset;
       }
       this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+      void this.drainPendingSyncChanges();
       return;
     }
     if (message.type === "sync-posted") {
-      this.pendingChanges = Math.max(0, this.pendingChanges - 1);
-      this.emitStatus(this.pendingChanges > 0 ? "syncing" : "ready");
+      if (this.acknowledgeSyncChange(message.record)) {
+        void this.drainPendingSyncChanges();
+      }
       return;
     }
     if (message.type === "sync-ready") {

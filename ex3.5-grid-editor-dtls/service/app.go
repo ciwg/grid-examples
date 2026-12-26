@@ -240,6 +240,11 @@ func (app *App) PostSync(documentID string, participantID string, recipientID st
 	}
 	app.mu.Lock()
 	defer app.mu.Unlock()
+	// Intent: Return the first accepted local receipt before allocating another
+	// envelope or updating a snapshot for an already accepted change. Source: DI-mafan.
+	if record, err := app.findAcceptedLocalSync(documentID, participantID, recipientID, base64.StdEncoding.EncodeToString(messageBytes)); err != nil || record.EnvelopeCID != "" {
+		return record, err
+	}
 	app.maxLamport++
 	message := crdt.Message{
 		Kind:          "change",
@@ -271,6 +276,29 @@ func (app *App) PostSync(documentID string, participantID string, recipientID st
 		}
 	}
 	return record, nil
+}
+
+func (app *App) findAcceptedLocalSync(documentID, participantID, recipientID, messageBase64 string) (crdt.SyncRecord, error) {
+	for _, record := range app.syncFeeds[documentID] {
+		if record.Author != app.identity.KeyID() || record.ParticipantID != participantID ||
+			record.RecipientID != recipientID || record.MessageBase64 != messageBase64 {
+			continue
+		}
+		// Intent: A restore also projects a change into the feed. Only receipts
+		// for the local live-document submission are eligible here. Source: DI-mafan.
+		encoded, err := app.cas.Get(record.EnvelopeCID)
+		if err != nil {
+			return crdt.SyncRecord{}, fmt.Errorf("load accepted sync envelope: %w", err)
+		}
+		envelope, err := protocol.ParseEnvelope(encoded)
+		if err != nil {
+			return crdt.SyncRecord{}, fmt.Errorf("parse accepted sync envelope: %w", err)
+		}
+		if envelope.PCID.String() == app.documentPCID.String() {
+			return record, nil
+		}
+	}
+	return crdt.SyncRecord{}, nil
 }
 
 func (app *App) UpdateSyncSnapshot(documentID string, textBase64 string, replicaBase64 string) error {

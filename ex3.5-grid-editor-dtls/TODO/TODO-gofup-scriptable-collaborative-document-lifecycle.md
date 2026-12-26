@@ -94,6 +94,21 @@
   Verify with two distinct authorized Datatracker accounts and a frame reload.
   Analysis: [TE-vokof](../docs/thought-experiments/TE-vokof-embedded-profile-name.md).
 
+### DI-mafan
+
+- ID: DI-mafan
+- Date: 2026-12-25 22:51:54 America/Los_Angeles
+- Status: active
+- Author: jj@thesalleys.com (JJ)
+- Decision: Adopt Alternative 2 in [TE-rozoj](../docs/thought-experiments/TE-rozoj-editor-reconnect-retry.md) for one open browser tab reconnecting to its local Ex3.5 relay. Queue exact Automerge changes in creation order, keep one unresolved send in flight, and clear an edit only on an accepted record or receipt that matches that submission. Check the accepted feed when an acknowledgment is ambiguous. After validating mutation authorization, atomically look up or append the local submission under the existing `PostSync` lock. Match document, authenticated participant, recipient, and exact change bytes. Return the existing accepted record on a retry.
+- Intent: Make offline edits reach both live browsers and the replayable accepted feed. A feed check before retry can race a late append. Perform deduplication where the relay serializes the append.
+- Constraints: Keep the queue in memory for the open tab. Use the current live-document message, `/sync` route, feed, and receipt formats. Reuse the accepted local feed for lookup and restart recovery. An expired or rejected grant pauses sending and leaves edits visibly pending. Recovery submissions carry change bytes without snapshot fields. Suppress recovery snapshot writes that could advance beyond their verified accepted prefix. An older valid snapshot is a bootstrap prefix and reopening must replay its accepted suffix. A retry receipt cannot replace or advance a snapshot. A checked-cursor snapshot upload and recovery of unsent changes across a tab close require separate decisions. Datatracker's authorization, handoff, and publication boundaries remain governed by DI-gofup and DI-mukuf.
+- Affects: Edit `web/src/automerge-relay.js`, `web/src/main.js`, and `service/app.go`. Use `pendingSyncChanges`, `drainPendingSyncChanges`, `acknowledgeSyncChange`, and `findAcceptedLocalSync` for the new queue and lookup code. Use current naming conventions for incidental local variables. Regenerate `web/app.js` with the existing build. Extend `web/src/automerge-relay.test.mjs`, `service/app_test.go`, and `service/browser_startup_test.go`. Retain `TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed` and add `TestHeadlessBrowsersRecoverFromOlderSnapshotAfterRelayRestart`.
+- Runtime scope: For one verification run, create one private directory matching `/tmp/jj169b-retry.*` and limit test-created reads, writes, and deletion to that root. Examples include `relay/`, `chrome-a/`, `chrome-b/`, `chrome-fresh/`, and build caches. Use OS-allocated loopback ports and fictional content. Remove the directory after recording the results.
+- Acceptance: Exercise failure before append, loss of an acknowledgment after append, retries racing the original and across restart, dependent queued edits with a concurrent peer, stale snapshot cursors, and rejected grants. Require one accepted record per retried submission and exact agreement between both browsers and independent accepted-feed replay. After relay restart, serve the deliberately older snapshot before observing both reopened browsers, including a fresh profile, recover all later accepted edits. These are requirements. Commit `3633a67` is the reproduced failing baseline.
+- Implementation approval: Pending separately. JJ approved intake items 1–14 for this decision record. 26-09 TODO 167 remains open.
+- Implementation authorization: JJ authorized implementation under DI-mafan in the subsequent review.
+
 ## Scope
 
 Implement the generic requirements in

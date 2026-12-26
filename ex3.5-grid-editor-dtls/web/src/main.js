@@ -399,9 +399,15 @@ async function bootDocument(documentID) {
       refreshTrace(documentID).catch((error) => showToast(`PromiseGrid trace failed: ${error.message}`));
     }
     loadRelayState(basePath).then(async (latestRelayState) => {
+      if (state.relay !== relay) {
+        return;
+      }
       applyRelayState(latestRelayState);
-      if ((latestRelayState.next_offset || 0) > state.relay.offset) {
-        await state.relay.reconcile();
+      // Intent: A successful state read also gives a disconnected editor a
+      // chance to replay its queue when the accepted feed has not advanced.
+      // Source: DI-mafan.
+      if ((latestRelayState.next_offset || 0) > relay.offset || relay.pendingChanges > 0) {
+        await relay.reconcile();
       }
     }).catch((error) => showToast(`relay state refresh failed: ${error.message}`));
   }, 350);
@@ -451,6 +457,13 @@ async function applySeedIfNeeded(documentID, relayState) {
 }
 
 function maybeBackfillSnapshot(relayState, forceCurrentReplica = false) {
+  // Intent: Keep the last accepted prefix available for fresh-browser replay
+  // during startup catch-up or recovery. The replica may still be missing
+  // accepted changes or contain unaccepted local changes. Source: DI-mafan.
+  if ((relayState.snapshot_present && !state.relay.initialSyncReady) ||
+      state.relay.pendingChanges > 0 || state.relay.syncRecovering) {
+    return;
+  }
   if ((!forceCurrentReplica && relayState.snapshot_present) || state.relay.getText() === "") {
     return;
   }

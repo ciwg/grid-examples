@@ -15,6 +15,71 @@ import (
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/store"
 )
 
+func TestPostSyncReturnsFirstLocalReceiptAcrossRetryAndRestart(t *testing.T) {
+	t.Parallel()
+	root := filepath.Join(t.TempDir(), "relay")
+	app, err := service.NewApp(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := base64.StdEncoding.EncodeToString([]byte{1, 2, 3, 4})
+	const count = 8
+	type result struct {
+		record crdt.SyncRecord
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan result, count)
+	for range count {
+		go func() {
+			<-start
+			record, err := app.PostSync("demo", "browser-a", "", change, "browser", "", "")
+			results <- result{record, err}
+		}()
+	}
+	close(start)
+	first := <-results
+	if first.err != nil || first.record.EnvelopeCID == "" {
+		t.Fatalf("first receipt: %+v", first)
+	}
+	for range count - 1 {
+		retry := <-results
+		if retry.err != nil || retry.record != first.record {
+			t.Fatalf("racing retry got %+v, want %+v", retry, first.record)
+		}
+	}
+	if got := len(app.SyncFeed("demo", 0, 16).Messages); got != 1 {
+		t.Fatalf("racing retries appended %d records, want 1", got)
+	}
+	// Intent: Exercise a lost reply after append and a late retry carrying a
+	// snapshot older than the relay's current one. Source: DI-mafan.
+	const text = "bmV3ZXI="
+	const replica = "CQgHBg=="
+	if _, err := app.PostSync("demo", "browser-b", "", change, "browser", text, replica); err != nil {
+		t.Fatal(err)
+	}
+	newer := app.State("demo")
+	reopened, err := service.NewApp(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := reopened.PostSync("demo", "browser-a", "", change, "browser", "b2xk", "CgkI")
+	if err != nil || receipt.EnvelopeCID != first.record.EnvelopeCID || receipt.Offset != first.record.Offset {
+		t.Fatalf("retry after restart got %+v, %v", receipt, err)
+	}
+	state := reopened.State("demo")
+	if state.MessageCount != 2 || state.SnapshotOffset != newer.SnapshotOffset ||
+		state.TextBase64 != text || state.ReplicaBase64 != replica {
+		t.Fatalf("late retry changed the accepted feed or snapshot: %+v", state)
+	}
+	for _, scope := range []struct{ document, recipient string }{{"demo", "room-peer"}, {"another", ""}} {
+		record, err := reopened.PostSync(scope.document, "browser-a", scope.recipient, change, "browser", "", "")
+		if err != nil || record.EnvelopeCID == first.record.EnvelopeCID {
+			t.Fatalf("distinct submission scope %+v: %+v, %v", scope, record, err)
+		}
+	}
+}
+
 func TestPostSyncAppearsInFeedAndReplay(t *testing.T) {
 	t.Parallel()
 	appA, err := service.NewApp(filepath.Join(t.TempDir(), "relay-a"))

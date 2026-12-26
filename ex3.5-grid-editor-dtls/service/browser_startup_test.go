@@ -26,8 +26,18 @@ import (
 const emptyReplicaBase64 = "hW9Kg8HDZmEAdQEQUDnUuZsuTLOKK6EtAqSUwAF91ThR16b5XY1P61eTHXkwnJNTicqZ35V+jMImBQWmigYBAgMCEwIjBkACVgIHFQkhAiMCNAFCAlYCgAECfwB/AX8Bf8660dIGfwB/B38HY29udGVudH8AfwEBfwR/AH8AAA=="
 
 func TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed(t *testing.T) {
+	runHeadlessBrowserReconnectProof(t, false)
+}
+
+// Intent: Verify recovery from an older accepted snapshot after process and browser restart. Source: DI-mafan
+func TestHeadlessBrowsersRecoverFromOlderSnapshotAfterRelayRestart(t *testing.T) {
+	runHeadlessBrowserReconnectProof(t, true)
+}
+
+func runHeadlessBrowserReconnectProof(t *testing.T, restart bool) {
+	t.Helper()
 	if os.Getenv("GRID_EDITOR_RECONNECT_PROOF") != "1" {
-		t.Skip("set GRID_EDITOR_RECONNECT_PROOF=1 to run the known-gap browser regression")
+		t.Skip("set GRID_EDITOR_RECONNECT_PROOF=1 to run the browser reconnect regression")
 	}
 	chromePath, err := exec.LookPath("google-chrome")
 	if err != nil {
@@ -53,7 +63,7 @@ func TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	open := func(profile, participant string) context.Context {
+	open := func(profile, participant, expectedText string) (context.Context, func()) {
 		t.Helper()
 		allocator, cancelAllocator := chromedp.NewExecAllocator(context.Background(), append(chromedp.DefaultExecAllocatorOptions[:],
 			chromedp.ExecPath(chromePath), chromedp.UserDataDir(filepath.Join(root, profile)),
@@ -61,14 +71,15 @@ func TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed(t *testing.T) {
 		)...)
 		browser, cancelBrowser := chromedp.NewContext(allocator)
 		ctx, cancelTimeout := context.WithTimeout(browser, 45*time.Second)
-		t.Cleanup(func() {
-			if err := chromedp.Cancel(browser); err != nil {
+		closeBrowser := sync.OnceFunc(func() {
+			if err := chromedp.Cancel(ctx); err != nil {
 				t.Errorf("close %s: %v", profile, err)
 			}
 			cancelTimeout()
 			cancelBrowser()
 			cancelAllocator()
 		})
+		t.Cleanup(closeBrowser)
 		participantJSON, err := json.Marshal(participant)
 		if err != nil {
 			t.Fatal(err)
@@ -79,6 +90,22 @@ func TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed(t *testing.T) {
 			_, err := page.AddScriptToEvaluateOnNewDocument(`
 sessionStorage.setItem("grid-editor-participant-id", ` + string(participantJSON) + `);
 window.reconnectProofPeers = [];
+window.reconnectProofSyncCursors = [];
+window.reconnectProofSnapshotWrites = 0;
+const originalFetch = window.fetch;
+window.fetch = (input, options) => {
+  if (typeof input === "string") {
+    const url = new URL(input, location.href);
+    if (url.pathname.endsWith("/webrtc-offer") && JSON.parse(options.body).channel === "sync") {
+      window.reconnectProofSyncCursors.push(Number(url.searchParams.get("since")));
+    }
+    if (url.pathname.endsWith("/snapshot") && options?.method === "POST") {
+      window.reconnectProofSnapshotWrites++;
+      return originalFetch(input, options).finally(() => window.reconnectProofSnapshotWrites--);
+    }
+  }
+  return originalFetch(input, options);
+};
 window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
   construct(target, args, receiver) {
     const peer = Reflect.construct(target, args, receiver);
@@ -89,12 +116,18 @@ window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
 			return err
 		}), chromedp.Navigate(server.URL+"/?doc="+document.DocumentID),
 			chromedp.Poll(`document.querySelector("#transport-mode")?.textContent.includes("browser sync: webrtc") &&
-window.reconnectProofPeers.some(peer => peer.connectionState === "connected")`, nil),
-			chromedp.Poll(editorText+` === "Shared paragraph\nAlice section\nBob section\n"`, nil))
-		return ctx
+window.reconnectProofPeers.some(peer => peer.connectionState === "connected")`, nil))
+		if err := chromedp.Run(ctx, chromedp.PollFunction(`expected => `+editorText+` === expected`, nil,
+			chromedp.WithPollingArgs(expectedText), chromedp.WithPollingTimeout(8*time.Second))); err != nil {
+			var actual string
+			var cursors []uint64
+			run(ctx, chromedp.Evaluate(editorText, &actual), chromedp.Evaluate(`window.reconnectProofSyncCursors`, &cursors))
+			t.Fatalf("%s text=%q, want %q (sync cursors %v): %v", profile, actual, expectedText, cursors, err)
+		}
+		return ctx, closeBrowser
 	}
-	a := open("chrome-a", "reconnect-alice")
-	b := open("chrome-b", "reconnect-bob")
+	a, closeAlice := open("chrome-a", "reconnect-alice", initial)
+	b, closeBob := open("chrome-b", "reconnect-bob", initial)
 	appendToLines := func(ctx context.Context, shared, section string, line int) {
 		t.Helper()
 		run(ctx, chromedp.PollFunction(`(viewSelector, shared, section, line) => {
@@ -124,6 +157,23 @@ window.reconnectProofPeers.some(peer => peer.connectionState === "connected")`, 
 		t.Fatalf("online fixture accepted %d Bob changes, want one", beforeOffline)
 	}
 
+	var olderSnapshot service.RelayState
+	if restart {
+		// Wait for the online prefix's snapshot writes to settle before
+		// measuring the cursor that recovery must preserve.
+		for _, browser := range []context.Context{a, b} {
+			run(browser, chromedp.Poll(`window.reconnectProofSnapshotWrites === 0`, nil))
+		}
+		olderSnapshot = app.State(document.DocumentID)
+		onlineText := "Shared paragraph A-ONLINE B-ONLINE\nAlice section\nBob section\n"
+		if !olderSnapshot.SnapshotPresent || olderSnapshot.SnapshotOffset == 0 ||
+			olderSnapshot.TextBase64 != base64.StdEncoding.EncodeToString([]byte(onlineText)) {
+			t.Fatalf("fixture needs the persisted online prefix: offset=%d present=%t", olderSnapshot.SnapshotOffset, olderSnapshot.SnapshotPresent)
+		}
+		// Keep Alice online and send her concurrent edits through recovery so
+		// neither browser can attach a snapshot to the recovery submissions.
+		run(a, chromedp.Evaluate(`window.reconnectProofPeers.forEach(peer => peer.close())`, nil))
+	}
 	run(b, network.EmulateNetworkConditions(true, 0, -1, -1),
 		chromedp.Evaluate(`window.reconnectProofPeers.forEach(peer => peer.close())`, nil),
 		chromedp.Poll(`!navigator.onLine && window.reconnectProofPeers.every(peer => peer.connectionState === "closed")`, nil))
@@ -179,6 +229,42 @@ process.stdout.write(doc.content?.toString() || "");`, emptyReplicaBase64)
 			lastReplayCount = len(feed.Messages)
 		}
 		if allEdits(aliceText) && aliceText == bobText && aliceText == feedText {
+			if records := bobAccepted(); records != beforeOffline+2 {
+				t.Fatalf("relay accepted %d Bob changes, want %d", records, beforeOffline+2)
+			}
+			t.Logf("both browsers and %d accepted records agree: %q", len(feed.Messages), feedText)
+			if restart {
+				closeAlice()
+				closeBob()
+				server.Close()
+				app = newLifecycleApp(t, filepath.Join(root, "relay"))
+				server = httptest.NewServer(service.NewServer(app).Handler())
+				t.Cleanup(server.Close)
+
+				restartedSnapshot := app.State(document.DocumentID)
+				restartedFeed := app.SyncFeed(document.DocumentID, 0, 256)
+				suffix := app.SyncFeed(document.DocumentID, restartedSnapshot.SnapshotOffset, 256)
+				if restartedSnapshot.SnapshotOffset != olderSnapshot.SnapshotOffset ||
+					restartedSnapshot.ReplicaBase64 != olderSnapshot.ReplicaBase64 ||
+					restartedSnapshot.TextBase64 != olderSnapshot.TextBase64 || len(suffix.Messages) == 0 {
+					t.Fatalf("relay did not retain the older snapshot and accepted suffix: before=%d after=%d suffix=%d",
+						olderSnapshot.SnapshotOffset, restartedSnapshot.SnapshotOffset, len(suffix.Messages))
+				}
+				if len(restartedFeed.Messages) != len(feed.Messages) || replay(restartedFeed) != feedText || bobAccepted() != beforeOffline+2 {
+					t.Fatal("accepted feed after restart differs from the converged pre-restart feed")
+				}
+				freshBob, _ := open("chrome-fresh", "reconnect-bob", feedText)
+				reopenedAlice, _ := open("chrome-a", "reconnect-alice", feedText)
+				for _, browser := range []context.Context{freshBob, reopenedAlice} {
+					var cursors []uint64
+					run(browser, chromedp.Evaluate(`window.reconnectProofSyncCursors`, &cursors))
+					if len(cursors) == 0 || cursors[0] != olderSnapshot.SnapshotOffset {
+						t.Fatalf("reopened browser sync cursors=%v, want first cursor %d", cursors, olderSnapshot.SnapshotOffset)
+					}
+				}
+				t.Logf("both reopened browsers started at snapshot cursor %d and recovered %d accepted suffix records",
+					olderSnapshot.SnapshotOffset, len(suffix.Messages))
+			}
 			return
 		}
 	}
