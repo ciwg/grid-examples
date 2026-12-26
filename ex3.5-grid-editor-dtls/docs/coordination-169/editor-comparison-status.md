@@ -87,4 +87,6 @@ The approved temporary directory was `/tmp/jj169b.YUu10N`. The isolated Ex3.5 re
 
 Git destination verified before publication: `git@github.com:ciwg/grid-examples.git`, branch `jj/collab-editor-scriptable-lifecycle`, upstream baseline `9364d06`. This comparison contributes only the report. The existing untracked `TEMP-HANDOFF.md` was left outside the staged paths.
 
+The comparison evidence commit `85a1507db751a620fbb3f87bbf8bc4c5606ce647` was pushed successfully to that branch. Local HEAD and its upstream agreed at verification.
+
 Next: Review the offline retry follow-up with the coordinator and decide whether reliable disconnected editing is required for the minutes workflow.
