@@ -16,12 +16,179 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chromedp/cdproto/network"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/service"
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/transport"
 )
 
 const emptyReplicaBase64 = "hW9Kg8HDZmEAdQEQUDnUuZsuTLOKK6EtAqSUwAF91ThR16b5XY1P61eTHXkwnJNTicqZ35V+jMImBQWmigYBAgMCEwIjBkACVgIHFQkhAiMCNAFCAlYCgAECfwB/AX8Bf8660dIGfwB/B38HY29udGVudH8AfwEBfwR/AH8AAA=="
+
+func TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed(t *testing.T) {
+	if os.Getenv("GRID_EDITOR_RECONNECT_PROOF") != "1" {
+		t.Skip("set GRID_EDITOR_RECONNECT_PROOF=1 to run the known-gap browser regression")
+	}
+	chromePath, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	app := newLifecycleApp(t, filepath.Join(root, "relay"))
+	const initial = "Shared paragraph\nAlice section\nBob section\n"
+	document, created, err := app.CreateDocument(service.DocumentCreateRequest{
+		Title: "Reconnect proof", Format: "markdown", Content: []byte(initial),
+	})
+	if err != nil || !created {
+		t.Fatalf("create test document: created=%t err=%v", created, err)
+	}
+	server := httptest.NewServer(service.NewServer(app).Handler())
+	t.Cleanup(server.Close)
+
+	const editorView = `document.querySelector("#editor .cm-content")?.cmTile?.root?.view`
+	const editorText = editorView + `?.state.doc.toString()`
+	run := func(ctx context.Context, actions ...chromedp.Action) {
+		t.Helper()
+		if err := chromedp.Run(ctx, actions...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(profile, participant string) context.Context {
+		t.Helper()
+		allocator, cancelAllocator := chromedp.NewExecAllocator(context.Background(), append(chromedp.DefaultExecAllocatorOptions[:],
+			chromedp.ExecPath(chromePath), chromedp.UserDataDir(filepath.Join(root, profile)),
+			chromedp.Flag("headless", true), chromedp.Flag("no-sandbox", true),
+		)...)
+		browser, cancelBrowser := chromedp.NewContext(allocator)
+		ctx, cancelTimeout := context.WithTimeout(browser, 45*time.Second)
+		t.Cleanup(func() {
+			if err := chromedp.Cancel(browser); err != nil {
+				t.Errorf("close %s: %v", profile, err)
+			}
+			cancelTimeout()
+			cancelBrowser()
+			cancelAllocator()
+		})
+		participantJSON, err := json.Marshal(participant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Track the actual connections so offline mode cannot leave a live
+		// DataChannel carrying edits after HTTP has been disconnected.
+		run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+			_, err := page.AddScriptToEvaluateOnNewDocument(`
+sessionStorage.setItem("grid-editor-participant-id", ` + string(participantJSON) + `);
+window.reconnectProofPeers = [];
+window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
+  construct(target, args, receiver) {
+    const peer = Reflect.construct(target, args, receiver);
+    window.reconnectProofPeers.push(peer);
+    return peer;
+  },
+});`).Do(ctx)
+			return err
+		}), chromedp.Navigate(server.URL+"/?doc="+document.DocumentID),
+			chromedp.Poll(`document.querySelector("#transport-mode")?.textContent.includes("browser sync: webrtc") &&
+window.reconnectProofPeers.some(peer => peer.connectionState === "connected")`, nil),
+			chromedp.Poll(editorText+` === "Shared paragraph\nAlice section\nBob section\n"`, nil))
+		return ctx
+	}
+	a := open("chrome-a", "reconnect-alice")
+	b := open("chrome-b", "reconnect-bob")
+	appendToLines := func(ctx context.Context, shared, section string, line int) {
+		t.Helper()
+		run(ctx, chromedp.PollFunction(`(viewSelector, shared, section, line) => {
+  const view = document.querySelector(viewSelector).cmTile.root.view;
+  view.dispatch({changes: {from: view.state.doc.line(1).to, insert: shared}, userEvent: "input.type"});
+  if (section) {
+    view.dispatch({changes: {from: view.state.doc.line(line).to, insert: section}, userEvent: "input.type"});
+  }
+  return true;
+}`, nil, chromedp.WithPollingArgs("#editor .cm-content", shared, section, line)))
+	}
+	appendToLines(a, " A-ONLINE", "", 2)
+	run(b, chromedp.Poll(editorText+`?.includes("A-ONLINE")`, nil))
+	appendToLines(b, " B-ONLINE", "", 3)
+	run(a, chromedp.Poll(editorText+`?.includes("B-ONLINE")`, nil))
+	bobAccepted := func() int {
+		count := 0
+		for _, record := range app.SyncFeed(document.DocumentID, 0, 256).Messages {
+			if record.ParticipantID == "reconnect-bob" {
+				count++
+			}
+		}
+		return count
+	}
+	beforeOffline := bobAccepted()
+	if beforeOffline != 1 {
+		t.Fatalf("online fixture accepted %d Bob changes, want one", beforeOffline)
+	}
+
+	run(b, network.EmulateNetworkConditions(true, 0, -1, -1),
+		chromedp.Evaluate(`window.reconnectProofPeers.forEach(peer => peer.close())`, nil),
+		chromedp.Poll(`!navigator.onLine && window.reconnectProofPeers.every(peer => peer.connectionState === "closed")`, nil))
+	appendToLines(a, " A-SAME", " A-SEPARATE", 2)
+	appendToLines(b, " B-SAME", " B-SEPARATE", 3)
+	run(b, chromedp.Poll(editorText+`?.includes("B-SAME") && `+editorText+`?.includes("B-SEPARATE")`, nil))
+	if records := bobAccepted(); records != beforeOffline {
+		t.Fatalf("offline fixture leaked a change to the relay: before=%d during=%d", beforeOffline, records)
+	}
+	run(b, network.EmulateNetworkConditions(false, 0, -1, -1), chromedp.Poll(`navigator.onLine`, nil))
+
+	replay := func(feed service.SyncFeed) string {
+		t.Helper()
+		input, err := json.Marshal(feed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Rebuild exclusively from accepted change bytes. A current relay or
+		// browser snapshot can contain text that never reached this feed.
+		command := exec.Command("node", "-e", `
+const Automerge = require("@automerge/automerge");
+const feed = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+let doc = Automerge.load(Buffer.from(process.argv[1], "base64"));
+for (const record of feed.messages) {
+  [doc] = Automerge.applyChanges(doc, [Buffer.from(record.message_base64, "base64")]);
+}
+process.stdout.write(doc.content?.toString() || "");`, emptyReplicaBase64)
+		command.Dir = filepath.Join(repoRoot(t), "web")
+		command.Stdin = bytes.NewReader(input)
+		text, err := command.Output()
+		if err != nil {
+			t.Fatalf("replay accepted Automerge feed: %v", err)
+		}
+		return string(text)
+	}
+	allEdits := func(text string) bool {
+		for _, marker := range []string{"A-ONLINE", "B-ONLINE", "A-SAME", "B-SAME", "A-SEPARATE", "B-SEPARATE"} {
+			if !strings.Contains(text, marker) {
+				return false
+			}
+		}
+		return true
+	}
+	var aliceText, bobText, feedText string
+	var feed service.SyncFeed
+	lastReplayCount := -1
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(150 * time.Millisecond) {
+		run(a, chromedp.Evaluate(editorText, &aliceText))
+		run(b, chromedp.Evaluate(editorText, &bobText))
+		feed = app.SyncFeed(document.DocumentID, 0, 256)
+		if len(feed.Messages) != lastReplayCount {
+			feedText = replay(feed)
+			lastReplayCount = len(feed.Messages)
+		}
+		if allEdits(aliceText) && aliceText == bobText && aliceText == feedText {
+			return
+		}
+	}
+	if aliceText != bobText || !allEdits(aliceText) {
+		t.Errorf("browser convergence failed: Alice=%q Bob=%q", aliceText, bobText)
+	}
+	if !allEdits(feedText) || feedText != aliceText || feedText != bobText {
+		t.Errorf("accepted feed replay failed (%d records): %q", len(feed.Messages), feedText)
+	}
+}
 
 func TestHeadlessBrowserFreshDocumentCompletesStartup(t *testing.T) {
 	chromePath, err := exec.LookPath("google-chrome")

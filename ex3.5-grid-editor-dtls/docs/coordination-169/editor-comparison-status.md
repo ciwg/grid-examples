@@ -89,4 +89,22 @@ Git destination verified before publication: `git@github.com:ciwg/grid-examples.
 
 The comparison evidence commit `85a1507db751a620fbb3f87bbf8bc4c5606ce647` was pushed successfully to that branch. Local HEAD and its upstream agreed at verification.
 
-Next: Review the offline retry follow-up with the coordinator and decide whether reliable disconnected editing is required for the minutes workflow.
+## Follow-up regression for 26-09 TODO 167
+
+`TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed` in `service/browser_startup_test.go` uses two Chrome profiles and the actual WebRTC browser path. With Bob's profile offline and its peer connections closed, Alice and Bob independently edit the same paragraph and separate sections. After network recovery the test requires both browser documents and a replay of the relay's accepted change feed to contain every edit and agree exactly. Replay applies the accepted Automerge changes to the editor's initial seed. It reads neither the relay snapshot nor the browser cache.
+
+```sh
+GRID_EDITOR_RECONNECT_PROOF=1 go test ./service \
+  -run '^TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed$' -count=1 -v
+```
+
+The final opt-in run exited 1 after 23.45 seconds. These are the exact two failing assertions, with `\n` denoting a line break:
+
+```text
+browser convergence failed: Alice="Shared paragraph A-ONLINE B-ONLINE A-SAME\nAlice section A-SEPARATE\nBob section\n" Bob="Shared paragraph A-ONLINE B-ONLINE A-SAME B-SAME\nAlice section A-SEPARATE\nBob section B-SEPARATE\n"
+accepted feed replay failed (5 records): "Shared paragraph A-ONLINE B-ONLINE A-SAME\nAlice section A-SEPARATE\nBob section\n"
+```
+
+Both existing headless checks for startup and editing after a review snapshot passed. With the opt-in variable unset the reconnect regression is skipped. Its test workspace `/tmp/jj169b-reconnect.znXdZO` was removed. 26-09 TODO 167 remains open. Product implementation and Datatracker were outside the regression change.
+
+Next: Record the reconnect retry and acknowledgment design for decision framing.
