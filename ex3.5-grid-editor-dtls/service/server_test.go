@@ -3,6 +3,7 @@ package service_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -181,6 +182,118 @@ func TestServerStoresLoopbackSnapshot(t *testing.T) {
 	}
 	assertBodyContains(t, response.Body.String(), `"snapshot_present":true`)
 	assertBodyContains(t, response.Body.String(), `"text_base64":"I0xpdmUgRGVtbyBTY3JpcHQ="`)
+}
+
+func TestCheckedSnapshotCursor(t *testing.T) {
+	root := t.TempDir()
+	app, err := service.NewApp(root, service.AppOptions{RemoteAccessToken: "ex3-demo-access"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := service.NewServer(app).Handler()
+	post := func(t *testing.T, body, address, token string, want int) {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodPost, "/api/local/documents/demo/snapshot", strings.NewReader(body))
+		request.RemoteAddr = address
+		if token != "" {
+			request.Header.Set("Authorization", "Bearer "+token)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != want {
+			t.Fatalf("status=%d want=%d: %s", response.Code, want, response.Body.String())
+		}
+	}
+	const local = "127.0.0.1:4123"
+	const remote = "198.51.100.20:4123"
+	const first = `{"participant_id":"browser-a","text_base64":"YQ==","replica_base64":"AQID"`
+	const second = `{"participant_id":"browser-a","text_base64":"Yg==","replica_base64":"BAUG"`
+	post(t, first+`,"applied_cursor":0}`, local, "", http.StatusOK)
+	if state := app.State("demo"); !state.SnapshotPresent || state.SnapshotOffset != 0 {
+		t.Fatalf("explicit zero not saved: %+v", state)
+	}
+	t.Run("malformed_or_future", func(t *testing.T) {
+		for _, cursor := range []string{"null", `"0"`, "-1", "1.5", "1e0", "18446744073709551616", "1"} {
+			post(t, first+`,"applied_cursor":`+cursor+`}`, local, "", http.StatusBadRequest)
+		}
+	})
+	t.Run("authorization", func(t *testing.T) {
+		post(t, first+`,"applied_cursor":1}`, remote, "", http.StatusForbidden)
+		request := httptest.NewRequest(http.MethodPost, "/api/local/documents/demo/session", strings.NewReader(`{"participant_id":"browser-a"}`))
+		request.RemoteAddr = remote
+		request.Header.Set("X-Grid-Access-Token", "ex3-demo-access")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		var session struct{ Capabilities map[string]string }
+		if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil || response.Code != http.StatusOK || session.Capabilities["sync"] == "" {
+			t.Fatalf("issue scoped session: status=%d err=%v", response.Code, err)
+		}
+		wrongParticipant := strings.Replace(first, "browser-a", "browser-b", 1)
+		post(t, wrongParticipant+`,"applied_cursor":0}`, remote, session.Capabilities["sync"], http.StatusForbidden)
+		post(t, first+`,"applied_cursor":0}`, remote, session.Capabilities["sync"], http.StatusOK)
+	})
+	t.Run("identical_and_conflicting_same_cursor", func(t *testing.T) {
+		post(t, first+`,"applied_cursor":0}`, local, "", http.StatusOK)
+		for _, body := range []string{
+			strings.Replace(first, "YQ==", "Yg==", 1),
+			strings.Replace(first, "AQID", "BAUG", 1),
+		} {
+			post(t, body+`,"applied_cursor":0}`, local, "", http.StatusConflict)
+		}
+	})
+	record, err := app.PostSync("demo", "fictional-author", "", "AQID", "browser", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("inclusive_conflict_preserves_snapshot", func(t *testing.T) {
+		// Include a document record exactly on a proposed advancing cursor.
+		boundary, err := app.PostSync("demo", "fictional-author", "", "BAUG", "browser", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if boundary.Offset <= record.Offset || boundary.Offset == 0 {
+			t.Fatalf("invalid test boundary: %d", boundary.Offset)
+		}
+		path := filepath.Join(root, "document-lifecycle.json")
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		post(t, second+fmt.Sprintf(`,"applied_cursor":%d}`, boundary.Offset), local, "", http.StatusConflict)
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := app.State("demo")
+		if !bytes.Equal(after, before) || state.SnapshotOffset != 0 || state.TextBase64 != "YQ==" || state.ReplicaBase64 != "AQID" {
+			t.Fatalf("conflict changed the prior snapshot: %+v", state)
+		}
+	})
+	appliedCursor := app.State("demo").NextOffset
+	t.Run("unrelated_log_gaps", func(t *testing.T) {
+		if _, err := app.PostSync("other-doc", "fictional-author", "", "AQID", "browser", "", ""); err != nil {
+			t.Fatal(err)
+		}
+		if app.State("demo").NextOffset <= appliedCursor {
+			t.Fatal("other document did not advance global head")
+		}
+		post(t, second+fmt.Sprintf(`,"applied_cursor":%d}`, appliedCursor), local, "", http.StatusOK)
+		if state := app.State("demo"); state.SnapshotOffset != appliedCursor || state.TextBase64 != "Yg==" || state.ReplicaBase64 != "BAUG" {
+			t.Fatalf("did not store the submitted pair: %+v", state)
+		}
+	})
+	t.Run("snapshot_regression", func(t *testing.T) {
+		post(t, first+`,"applied_cursor":0}`, local, "", http.StatusConflict)
+		if state := app.State("demo"); state.SnapshotOffset != appliedCursor || state.TextBase64 != "Yg==" {
+			t.Fatalf("snapshot regressed: %+v", state)
+		}
+	})
+	t.Run("legacy_request", func(t *testing.T) {
+		post(t, second+`}`, local, "", http.StatusOK)
+		if state := app.State("demo"); state.SnapshotOffset != state.NextOffset || state.SnapshotOffset <= appliedCursor {
+			t.Fatalf("omitted cursor did not use the legacy head: %+v", state)
+		}
+	})
 }
 
 func TestServerIssuesRemoteSessionWithBootstrapToken(t *testing.T) {

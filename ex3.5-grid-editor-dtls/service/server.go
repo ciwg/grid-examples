@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -659,9 +660,10 @@ func (server *Server) handleSnapshot(writer http.ResponseWriter, request *http.R
 	}
 	request.Body = http.MaxBytesReader(writer, request.Body, maxChangeBytesLen*4)
 	var payload struct {
-		ParticipantID string `json:"participant_id"`
-		TextBase64    string `json:"text_base64"`
-		ReplicaBase64 string `json:"replica_base64"`
+		ParticipantID string          `json:"participant_id"`
+		TextBase64    string          `json:"text_base64"`
+		ReplicaBase64 string          `json:"replica_base64"`
+		AppliedCursor json.RawMessage `json:"applied_cursor"`
 	}
 	if err := decodeJSONBody(writer, request, &payload); err != nil {
 		http.Error(writer, err.Error(), http.StatusBadRequest)
@@ -671,7 +673,24 @@ func (server *Server) handleSnapshot(writer http.ResponseWriter, request *http.R
 		http.Error(writer, err.Error(), http.StatusForbidden)
 		return
 	}
-	if err := server.app.UpdateSyncSnapshot(documentID, payload.TextBase64, payload.ReplicaBase64); err != nil {
+	// Intent: Preserve the existing cursorless endpoint for legacy callers while
+	// treating an explicit zero as a checked replay boundary. Source: DI-tonad.
+	var err error
+	if payload.AppliedCursor == nil {
+		err = server.app.UpdateSyncSnapshot(documentID, payload.TextBase64, payload.ReplicaBase64)
+	} else {
+		var appliedCursor *uint64
+		if decodeErr := json.Unmarshal(payload.AppliedCursor, &appliedCursor); decodeErr != nil || appliedCursor == nil {
+			http.Error(writer, "applied_cursor must be an unsigned JSON integer", http.StatusBadRequest)
+			return
+		}
+		err = server.app.UpdateSyncSnapshotAtCursor(documentID, payload.TextBase64, payload.ReplicaBase64, *appliedCursor)
+	}
+	if errors.Is(err, errSnapshotCursorConflict) {
+		http.Error(writer, err.Error(), http.StatusConflict)
+		return
+	}
+	if err != nil {
 		http.Error(writer, err.Error(), http.StatusBadRequest)
 		return
 	}

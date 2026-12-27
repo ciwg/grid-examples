@@ -184,6 +184,18 @@
 - Constraints: Match the Neovim acceptance by envelope CID and exact change bytes and preserve its node A offset on restart. Replay from the saved snapshot cursor inclusive and compare the reconstructed text and Automerge heads against full-feed replay. Keep node B offline and old browsers closed. Report snapshot freshness, durable replay, and fresh-profile rendering separately. Preserve the existing acceptance assertions and DI-mafan, DI-bulur, and DI-dirav. No product-code or dependency changes.
 - Affects: The approved test file and one private `/tmp/jj169b-nvim-browser-recovery.*` runtime root for a single isolated test run with fictional content, OS-assigned loopback ports, and verified cleanup. Evidence belongs in `ex3.5-grid-editor-dtls/docs/coordination-169/editor-comparison-status.md`.
 
+
+### DI-tonad
+
+- ID: DI-tonad
+- Date: 2026-12-27 01:46:04 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Lock intake A–C in [TE-sotoh](../ex3.5-grid-editor-dtls/docs/thought-experiments/TE-sotoh-deferred-snapshot-refresh.md) under DR-rubaj and TODO ditaz.3. Retain a pending browser refresh per document and separately approve the optional checked `applied_cursor` endpoint field. Use the implementation and test names in the intake and existing descriptive conventions for local variables.
+- Intent: Publish a deferred snapshot only when its replica and inclusive replay cursor cover the same accepted document prefix.
+- Constraints: Gate on matching local acceptance and verified catch-up. Allow one publication at a time, keep later work pending, and never fall back to cursorless publication. Distinguish omission from explicit zero. Validate authorization, reject malformed or future cursors, reject regression and conflicting same-cursor retries, and require byte-for-byte replica and text identity for equal-cursor success. A newer accepted document record conflicts without changing the saved snapshot; unrelated gaps are allowed. Preserve legacy callers, DI-mafan, DI-pataz, and direct DTLS behavior.
+- Affects: `web/src/main.js`, `web/src/automerge-relay.js`, `web/app.js`, `service/server.go`, `service/app.go`, and the three approved regression files in TE-sotoh. Verify within one `/tmp/jj169b-snapshot-refresh.*` root and record results in the coordination report. No commit before review.
+
 ## Work items
 
 - [x] ditaz.1 Copy Ex3 into the approved experimental directory.

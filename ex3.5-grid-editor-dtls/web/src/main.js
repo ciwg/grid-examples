@@ -150,7 +150,6 @@ const state = {
   metadata: normalizeMetadataRecord("demo", {}),
   traceEntries: [],
   tracePollTimer: null,
-  snapshotBackfillPending: false,
   peerDelivery: [],
 };
 
@@ -366,7 +365,7 @@ async function bootDocument(documentID) {
     updateReplicaEvidence();
     updateDerivedTitle(text);
     renderPreview();
-    maybeBackfillSnapshot(relayState, true);
+    relay.requestSnapshotRefresh();
   });
   relay.on("status", (status) => {
     renderStatus(status);
@@ -409,6 +408,11 @@ async function bootDocument(documentID) {
       if ((latestRelayState.next_offset || 0) > relay.offset || relay.pendingChanges > 0) {
         await relay.reconcile();
       }
+      // Intent: Recheck a deferred refresh on the existing catch-up cadence,
+      // even when startup or acceptance left the feed cursor unchanged. Source: DI-tonad.
+      if (state.relay === relay) {
+        await relay.flushSnapshotRefresh(latestRelayState);
+      }
     }).catch((error) => showToast(`relay state refresh failed: ${error.message}`));
   }, 350);
   // Intent: Let the shared document establish its durable relay connection
@@ -435,7 +439,9 @@ async function bootDocument(documentID) {
     await refreshMetadata(documentID);
     await applySeedIfNeeded(documentID, relayState);
   }
-  maybeBackfillSnapshot(relayState);
+  if (!relayState.snapshot_present) {
+    relay.requestSnapshotRefresh();
+  }
   if (!embedded) {
     await refreshPublished(documentID);
     await searchMetadataCatalog(false);
@@ -454,36 +460,6 @@ async function applySeedIfNeeded(documentID, relayState) {
   state.editor.setText(seed);
   registry.registerSeedContent(documentID, "");
   registry.touchEdited(documentID);
-}
-
-function maybeBackfillSnapshot(relayState, forceCurrentReplica = false) {
-  // Intent: Keep the last accepted prefix available for fresh-browser replay
-  // during startup catch-up or recovery. The replica may still be missing
-  // accepted changes or contain unaccepted local changes. Source: DI-mafan.
-  if ((relayState.snapshot_present && !state.relay.initialSyncReady) ||
-      state.relay.pendingChanges > 0 || state.relay.syncRecovering) {
-    return;
-  }
-  if ((!forceCurrentReplica && relayState.snapshot_present) || state.relay.getText() === "") {
-    return;
-  }
-  if (state.snapshotBackfillPending) {
-    return;
-  }
-  state.snapshotBackfillPending = true;
-  // Intent: Publish a relay snapshot once a late-joining browser has real
-  // document content, and replace an older local snapshot after a remote
-  // direct-DTLS envelope updates the browser replica. This keeps restart
-  // recovery aligned with the visible converged document rather than retaining
-  // a stale first-edit snapshot. Source: DI-ribaf; DI-pirov.
-  state.relay.publishSnapshot()
-    .then(() => {
-      relayState.snapshot_present = true;
-    })
-    .catch((error) => showToast(`Snapshot publish failed: ${error.message}`))
-    .finally(() => {
-      state.snapshotBackfillPending = false;
-    });
 }
 
 async function loadRelayState(basePath) {

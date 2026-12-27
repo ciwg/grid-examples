@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -326,6 +327,42 @@ func (app *App) UpdateSyncSnapshot(documentID string, textBase64 string, replica
 	if err := app.documentLifecycle.saveLiveSnapshot(documentID, snapshot); err != nil {
 		return fmt.Errorf("persist document snapshot: %w", err)
 	}
+	return nil
+}
+
+var errSnapshotCursorConflict = errors.New("snapshot cursor conflicts with accepted document state")
+
+// UpdateSyncSnapshotAtCursor stores the submitted replica at its applied cursor.
+// Intent: Serialize the cursor check with acceptance so an intervening document
+// append cannot move the replay boundary past a change absent from the replica. Source: DI-tonad.
+func (app *App) UpdateSyncSnapshotAtCursor(documentID, textBase64, replicaBase64 string, appliedCursor uint64) error {
+	if err := validateDocumentID(documentID); err != nil {
+		return err
+	}
+	if textBase64 == "" || replicaBase64 == "" {
+		return fmt.Errorf("snapshot text and replica bytes are required")
+	}
+	app.mu.Lock()
+	defer app.mu.Unlock()
+	if appliedCursor > app.log.NextOffset() {
+		return fmt.Errorf("applied_cursor is beyond the accepted log head")
+	}
+	previous, hasSnapshot := app.syncSnapshots[documentID]
+	if hasSnapshot && appliedCursor <= previous.Offset {
+		if appliedCursor == previous.Offset && textBase64 == previous.TextBase64 && replicaBase64 == previous.ReplicaBase64 {
+			return nil
+		}
+		return errSnapshotCursorConflict
+	}
+	records := app.syncFeeds[documentID]
+	if len(records) > 0 && records[len(records)-1].Offset >= appliedCursor {
+		return errSnapshotCursorConflict
+	}
+	snapshot := DocumentSnapshot{TextBase64: textBase64, ReplicaBase64: replicaBase64, Offset: appliedCursor}
+	if err := app.documentLifecycle.saveLiveSnapshot(documentID, snapshot); err != nil {
+		return fmt.Errorf("persist document snapshot: %w", err)
+	}
+	app.syncSnapshots[documentID] = snapshot
 	return nil
 }
 

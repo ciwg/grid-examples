@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,6 +61,7 @@ func runHeadlessBrowserReconnectProof(t *testing.T, restart bool) {
 
 	const editorView = `document.querySelector("#editor .cm-content")?.cmTile?.root?.view`
 	const editorText = editorView + `?.state.doc.toString()`
+	holdCheckedSnapshot := false
 	run := func(ctx context.Context, actions ...chromedp.Action) {
 		t.Helper()
 		if err := chromedp.Run(ctx, actions...); err != nil {
@@ -94,6 +97,7 @@ sessionStorage.setItem("grid-editor-participant-id", ` + string(participantJSON)
 window.reconnectProofPeers = [];
 window.reconnectProofSyncCursors = [];
 window.reconnectProofSnapshotWrites = 0;
+window.reconnectProofHoldCheckedSnapshot = ` + strconv.FormatBool(holdCheckedSnapshot) + `;
 const originalFetch = window.fetch;
 window.fetch = (input, options) => {
   if (typeof input === "string") {
@@ -102,6 +106,11 @@ window.fetch = (input, options) => {
       window.reconnectProofSyncCursors.push(Number(url.searchParams.get("since")));
     }
     if (url.pathname.endsWith("/snapshot") && options?.method === "POST") {
+      // Intent: Preserve the deliberately older restart fixture while allowing
+      // its assertions to catch unexpected cursorless writes. Source: DI-mafan; DI-tonad.
+      if (window.reconnectProofHoldCheckedSnapshot && Object.hasOwn(JSON.parse(options.body), "applied_cursor")) {
+        return Promise.resolve(new Response(null, { status: 409 }));
+      }
       window.reconnectProofSnapshotWrites++;
       return originalFetch(input, options).finally(() => window.reconnectProofSnapshotWrites--);
     }
@@ -161,10 +170,12 @@ window.reconnectProofPeers.some(peer => peer.connectionState === "connected")`, 
 
 	var olderSnapshot service.RelayState
 	if restart {
+		holdCheckedSnapshot = true
 		// Wait for the online prefix's snapshot writes to settle before
 		// measuring the cursor that recovery must preserve.
 		for _, browser := range []context.Context{a, b} {
-			run(browser, chromedp.Poll(`window.reconnectProofSnapshotWrites === 0`, nil))
+			run(browser, chromedp.Evaluate(`window.reconnectProofHoldCheckedSnapshot = true`, nil),
+				chromedp.Poll(`window.reconnectProofSnapshotWrites === 0`, nil))
 		}
 		olderSnapshot = app.State(document.DocumentID)
 		onlineText := "Shared paragraph A-ONLINE B-ONLINE\nAlice section\nBob section\n"
@@ -845,6 +856,115 @@ func runNeovimRecoveryNode(t *testing.T, root, documentID string) {
 	}
 }
 
+func TestHeadlessBrowserPublishesDeferredSnapshotAfterCatchUp(t *testing.T) {
+	chrome, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("google-chrome not available")
+	}
+	const documentID = "fictional-deferred-snapshot"
+	const initialText = "Fictional initial text"
+	const suffixText = "Fictional accepted suffix"
+	const concurrentText = "Fictional concurrent edit"
+	command := exec.Command("node", "-e", `
+const A = require("@automerge/automerge");
+const b64 = (bytes) => Buffer.from(bytes).toString("base64");
+let doc = A.load(Buffer.from(process.argv[1], "base64"));
+let previous = "";
+const changes = process.argv.slice(2).map((text) => {
+  doc = A.change(doc, (draft) => A.next.splice(draft, ["content"], 0, previous.length, text));
+  previous = text;
+  return { change: b64(A.getLastLocalChange(doc)), replica: b64(A.save(doc)) };
+});
+process.stdout.write(JSON.stringify(changes));`, emptyReplicaBase64, initialText, suffixText, concurrentText)
+	command.Dir = filepath.Join(repoRoot(t), "web")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("build fictional Automerge changes: %v: %s", err, output)
+	}
+	var changes []struct{ Change, Replica string }
+	if err := json.Unmarshal(output, &changes); err != nil || len(changes) != 3 {
+		t.Fatalf("decode fictional changes: count=%d err=%v", len(changes), err)
+	}
+	for _, scenario := range []struct {
+		name       string
+		concurrent bool
+		wantText   string
+	}{{"startup_deferral", false, suffixText}, {"in_flight_conflict", true, concurrentText}} {
+		t.Run(scenario.name, func(t *testing.T) {
+			app := newLifecycleApp(t, t.TempDir())
+			if _, err := app.PostSync(documentID, "fictional-author", "", changes[0].Change, "browser", base64.StdEncoding.EncodeToString([]byte(initialText)), changes[0].Replica); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := app.PostSync(documentID, "fictional-author", "", changes[1].Change, "browser", "", ""); err != nil {
+				t.Fatal(err)
+			}
+			previous := app.State(documentID)
+			var attempts atomic.Int32
+			var completed sync.Once
+			saved := make(chan struct{})
+			handler := service.NewServer(app).Handler()
+			server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				if request.Method != http.MethodPost || !strings.HasSuffix(request.URL.Path, "/snapshot") {
+					handler.ServeHTTP(writer, request)
+					return
+				}
+				// Intent: Accept the concurrent edit after the browser has created its
+				// POST and before the write takes the acceptance lock. Source: DI-tonad.
+				conflict := attempts.Add(1) == 1 && scenario.concurrent
+				if conflict {
+					if _, err := app.PostSync(documentID, "fictional-author", "", changes[2].Change, "browser", "", ""); err != nil {
+						t.Errorf("append concurrent record: %v", err)
+						http.Error(writer, "failed to append fictional change", http.StatusInternalServerError)
+						return
+					}
+				}
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, request)
+				if conflict {
+					current := app.State(documentID)
+					if response.Code != http.StatusConflict || current.SnapshotOffset != previous.SnapshotOffset ||
+						current.ReplicaBase64 != previous.ReplicaBase64 || current.TextBase64 != previous.TextBase64 {
+						t.Errorf("racing publication did not preserve snapshot: status=%d cursor=%d", response.Code, current.SnapshotOffset)
+					}
+				}
+				for key, values := range response.Header() {
+					writer.Header()[key] = values
+				}
+				writer.WriteHeader(response.Code)
+				if _, err := writer.Write(response.Body.Bytes()); err != nil {
+					t.Errorf("write snapshot response: %v", err)
+				}
+				if response.Code == http.StatusOK {
+					completed.Do(func() { close(saved) })
+				}
+			}))
+			server.Listener = listenTCP4OrSkip(t)
+			server.Start()
+			defer server.Close()
+			snapshot := runHeadlessBrowserSnapshot(t, chrome, server.URL, documentID, chromedp.ActionFunc(func(ctx context.Context) error {
+				select {
+				case <-saved:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}))
+			if snapshot.EditorText != scenario.wantText {
+				t.Fatalf("displayed %q, want %q", snapshot.EditorText, scenario.wantText)
+			}
+			feed := app.SyncFeed(documentID, 0, 64)
+			current := app.State(documentID)
+			expected := base64.StdEncoding.EncodeToString([]byte(scenario.wantText))
+			if len(feed.Messages) < 2 || current.SnapshotOffset != feed.NextOffset || current.TextBase64 != expected {
+				t.Fatalf("snapshot cursor=%d feed cursor=%d text=%q", current.SnapshotOffset, feed.NextOffset, current.TextBase64)
+			}
+			if scenario.concurrent && attempts.Load() < 2 {
+				t.Fatal("publication did not retry after conflict")
+			}
+		})
+	}
+}
+
 func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 	chromePath, err := exec.LookPath("google-chrome")
 	if err != nil {
@@ -941,7 +1061,7 @@ type browserSnapshot struct {
 	PeerBadgesHTML string
 }
 
-func runHeadlessBrowserSnapshot(t *testing.T, chromePath, serverURL, documentID string) browserSnapshot {
+func runHeadlessBrowserSnapshot(t *testing.T, chromePath, serverURL, documentID string, observations ...chromedp.Action) browserSnapshot {
 	t.Helper()
 	// Intent: Drive Chrome through DevTools rather than virtual time, because a
 	// WebRTC DataChannel needs real ICE/DTLS timers before the document editor
@@ -970,6 +1090,7 @@ func runHeadlessBrowserSnapshot(t *testing.T, chromePath, serverURL, documentID 
 		// Let the editor's probe submit its CodeMirror change through the
 		// established DataChannel before this browser context is released.
 		chromedp.Sleep(500*time.Millisecond),
+		chromedp.Tasks(observations),
 		chromedp.OuterHTML("html", &snapshot.HTML, chromedp.ByQuery),
 		chromedp.Evaluate(`(() => {
 			const editor = document.querySelector("#editor .cm-content");

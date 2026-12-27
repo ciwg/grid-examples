@@ -236,6 +236,105 @@ test("reconcile replays a direct-node record that arrived after browser startup"
   }
 });
 
+for (const name of [
+  "retains a deferred snapshot refresh until catch-up and local acceptance",
+  "retries a conflicted snapshot after reconciling without dropping its cursor",
+  "retains a newer refresh while a publication is in flight",
+]) {
+  test(name, async () => {
+    const { AutomergeRelayClient } = await import("./automerge-relay.js");
+    const client = new AutomergeRelayClient({ basePath: "/api/local/documents/demo", participantID: "alice", documentID: "demo" });
+    const makeChange = (doc, text) => Automerge.change(Automerge.clone(doc), (draft) => {
+      Automerge.next.splice(draft, ["content"], 0, doc.content.toString().length, text);
+    });
+    const encode = (bytes) => Buffer.from(bytes).toString("base64");
+    const original = makeChange(client.doc, "original");
+    const relayState = { snapshot_present: true, replica_base64: encode(Automerge.save(original)), snapshot_offset: 1 };
+    const first = makeChange(original, "first accepted");
+    const second = makeChange(first, "second accepted");
+    const record = (doc, offset, participant_id = "bob") => ({
+      participant_id, offset, envelope_cid: `accepted-${offset}`, message_base64: encode(Automerge.getLastLocalChange(doc)),
+    });
+    const messages = [record(first, 1)];
+    const posts = [];
+    const originalFetch = globalThis.fetch;
+    const posting = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let postStatus = 200;
+    let holdPublication = false;
+    globalThis.fetch = async (_url, init) => {
+      if (init.method === "POST") {
+        posts.push(JSON.parse(init.body));
+        if (holdPublication) {
+          posting.resolve();
+          await release.promise;
+        }
+        return { ok: postStatus === 200, status: postStatus };
+      }
+      return { ok: true, json: async () => ({ messages: [...messages], next_offset: messages.at(-1).offset + 1 }) };
+    };
+    try {
+      client.connected = true;
+      client.primeFromRelayState(relayState);
+      await client.receive(messages[0]);
+      client.requestSnapshotRefresh();
+      if (name.startsWith("retains a deferred")) {
+        await client.flushSnapshotRefresh(relayState);
+        assert.equal(posts.length, 0);
+        assert.equal(client.snapshotRefreshPending, true);
+        client.initialSyncReady = true;
+        client.postChange = async () => null;
+        client.replaceText("local accepted");
+        await new Promise(setImmediate);
+        await client.flushSnapshotRefresh(relayState);
+        assert.equal(posts.length, 0);
+        const localRecord = record(client.doc, 2, "alice");
+        messages.push(localRecord);
+        assert.equal(client.acknowledgeSyncChange(localRecord), true);
+        await client.flushSnapshotRefresh(relayState);
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0].applied_cursor, 3);
+        assert.equal(Buffer.from(posts[0].text_base64, "base64").toString(), "local accepted");
+      } else if (name.startsWith("retries")) {
+        client.initialSyncReady = true;
+        postStatus = 409;
+        await client.flushSnapshotRefresh(relayState);
+        assert.equal(client.snapshotRefreshPending, true);
+        messages.push(record(second, 2));
+        await client.receive(messages[1]);
+        postStatus = 400;
+        await assert.rejects(client.flushSnapshotRefresh(relayState), /snapshot POST failed: 400/);
+        assert.equal(client.snapshotRefreshPending, true);
+        assert.deepEqual(posts.map((post) => post.applied_cursor), [2, 3]);
+        postStatus = 200;
+        await client.flushSnapshotRefresh(relayState);
+        assert.deepEqual(posts.map((post) => post.applied_cursor), [2, 3, 3]);
+        assert.equal(Buffer.from(posts.at(-1).text_base64, "base64").toString(), "second accepted");
+      } else {
+        client.initialSyncReady = true;
+        holdPublication = true;
+        const inFlight = client.flushSnapshotRefresh(relayState);
+        await posting.promise;
+        messages.push(record(second, 2));
+        await client.receive(messages[1]);
+        client.requestSnapshotRefresh();
+        await client.flushSnapshotRefresh(relayState);
+        assert.equal(posts.length, 1);
+        release.resolve();
+        await inFlight;
+        assert.equal(client.snapshotRefreshPending, true);
+        holdPublication = false;
+        await client.flushSnapshotRefresh(relayState);
+        assert.deepEqual(posts.map((post) => post.applied_cursor), [2, 3]);
+      }
+      assert.equal(client.snapshotRefreshPending, false);
+    } finally {
+      release.resolve();
+      globalThis.fetch = originalFetch;
+    }
+  });
+}
+
 test("recoverFromRelayHistory replays from offset zero when a primed snapshot is blank", async () => {
   const { AutomergeRelayClient } = await import("./automerge-relay.js");
   const source = new AutomergeRelayClient({

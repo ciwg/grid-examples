@@ -24,6 +24,8 @@ export class AutomergeRelayClient {
     this.syncRecovering = false;
     this.syncRetryBlocked = false;
     this.syncReconciliation = null;
+    this.snapshotRefreshPending = false;
+    this.snapshotRefreshInFlight = false;
     this.transport = "polling";
     this.capabilities = options.capabilities || {};
     this.initialSyncReady = false;
@@ -393,8 +395,80 @@ export class AutomergeRelayClient {
     return bytesToBase64(change);
   }
 
-  async publishSnapshot() {
-    const response = await fetch(`${this.basePath}/snapshot`, {
+  requestSnapshotRefresh() {
+    this.snapshotRefreshPending = true;
+  }
+
+  async flushSnapshotRefresh(relayState) {
+    if (!this.snapshotRefreshPending || this.snapshotRefreshInFlight || !this.initialSyncReady ||
+        !this.connected || this.pendingChanges > 0 || this.syncInFlight || this.syncRetryBlocked || this.getText() === "") {
+      return;
+    }
+    this.snapshotRefreshInFlight = true;
+    this.snapshotRefreshPending = false;
+    let saved = false;
+    try {
+      // Intent: Rebuild a verified accepted prefix from the relay snapshot and
+      // feed, even after recovery. A visible replica can contain unaccepted
+      // local edits or be missing accepted changes. Source: DI-mafan; DI-tonad.
+      let replica = relayState.snapshot_present
+        ? Automerge.load(base64ToBytes(relayState.replica_base64))
+        : ensureDocument(null);
+      let appliedCursor = relayState.snapshot_present ? (relayState.snapshot_offset ?? 0) : 0;
+      const acceptedHashes = [];
+      while (true) {
+        const response = await fetch(`${this.basePath}/sync?since=${appliedCursor}&limit=256`, {
+          headers: bearerHeaders(this.capabilities.sync),
+        });
+        if (!response.ok) {
+          throw new Error(`snapshot feed read failed: ${response.status}`);
+        }
+        const { messages, next_offset: nextCursor } = await response.json();
+        if (!Number.isSafeInteger(nextCursor) || nextCursor < appliedCursor ||
+            (messages.length > 0 && nextCursor === appliedCursor)) {
+          throw new Error("invalid snapshot feed cursor");
+        }
+        const changes = [];
+        for (const record of messages) {
+          if (record.recipient_id && record.recipient_id !== this.participantID) {
+            return;
+          }
+          const change = base64ToBytes(record.message_base64);
+          changes.push(change);
+          acceptedHashes.push(Automerge.decodeChange(change).hash);
+        }
+        [replica] = Automerge.applyChanges(replica, changes);
+        appliedCursor = nextCursor;
+        if (messages.length < 256) {
+          break;
+        }
+      }
+      if (!this.connected || !this.initialSyncReady || this.pendingChanges > 0 || this.syncInFlight || this.syncRetryBlocked ||
+          Automerge.getMissingDeps(replica, acceptedHashes).length > 0 ||
+          JSON.stringify(Automerge.getHeads(replica).sort()) !== JSON.stringify(Automerge.getHeads(this.doc).sort())) {
+        return;
+      }
+      // Intent: Refresh a late joiner's older snapshot after accepted peer
+      // changes reach the local replica. Keep its replay cursor attached to
+      // the reconstructed prefix, including when another edit arrives during
+      // the save. Source: DI-ribaf; DI-pirov; DI-tonad.
+      if (relayState.snapshot_present && acceptedHashes.length === 0) {
+        saved = true;
+        return;
+      }
+      const response = await this.publishSnapshot(appliedCursor, replica);
+      saved = response.ok;
+      if (!saved && response.status !== 409) {
+        throw new Error(`snapshot POST failed: ${response.status}`);
+      }
+    } finally {
+      this.snapshotRefreshInFlight = false;
+      this.snapshotRefreshPending ||= !saved;
+    }
+  }
+
+  async publishSnapshot(appliedCursor, replica) {
+    return fetch(`${this.basePath}/snapshot`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -402,13 +476,11 @@ export class AutomergeRelayClient {
       },
       body: JSON.stringify({
         participant_id: this.participantID,
-        text_base64: bytesToBase64(new TextEncoder().encode(this.getText())),
-        replica_base64: bytesToBase64(this.getReplicaBytes()),
+        text_base64: bytesToBase64(new TextEncoder().encode(replica.content?.toString() || "")),
+        replica_base64: bytesToBase64(Automerge.save(replica)),
+        applied_cursor: appliedCursor,
       }),
     });
-    if (!response.ok) {
-      throw new Error(`snapshot POST failed: ${response.status}`);
-    }
   }
 
   async receive(record) {

@@ -31858,6 +31858,8 @@ var AutomergeRelayClient = class {
     this.syncRecovering = false;
     this.syncRetryBlocked = false;
     this.syncReconciliation = null;
+    this.snapshotRefreshPending = false;
+    this.snapshotRefreshInFlight = false;
     this.transport = "polling";
     this.capabilities = options.capabilities || {};
     this.initialSyncReady = false;
@@ -32170,8 +32172,65 @@ var AutomergeRelayClient = class {
     }
     return bytesToBase64(change2);
   }
-  async publishSnapshot() {
-    const response = await fetch(`${this.basePath}/snapshot`, {
+  requestSnapshotRefresh() {
+    this.snapshotRefreshPending = true;
+  }
+  async flushSnapshotRefresh(relayState) {
+    if (!this.snapshotRefreshPending || this.snapshotRefreshInFlight || !this.initialSyncReady || !this.connected || this.pendingChanges > 0 || this.syncInFlight || this.syncRetryBlocked || this.getText() === "") {
+      return;
+    }
+    this.snapshotRefreshInFlight = true;
+    this.snapshotRefreshPending = false;
+    let saved = false;
+    try {
+      let replica = relayState.snapshot_present ? load2(base64ToBytes(relayState.replica_base64)) : ensureDocument(null);
+      let appliedCursor = relayState.snapshot_present ? relayState.snapshot_offset ?? 0 : 0;
+      const acceptedHashes = [];
+      while (true) {
+        const response2 = await fetch(`${this.basePath}/sync?since=${appliedCursor}&limit=256`, {
+          headers: bearerHeaders(this.capabilities.sync)
+        });
+        if (!response2.ok) {
+          throw new Error(`snapshot feed read failed: ${response2.status}`);
+        }
+        const { messages, next_offset: nextCursor } = await response2.json();
+        if (!Number.isSafeInteger(nextCursor) || nextCursor < appliedCursor || messages.length > 0 && nextCursor === appliedCursor) {
+          throw new Error("invalid snapshot feed cursor");
+        }
+        const changes = [];
+        for (const record of messages) {
+          if (record.recipient_id && record.recipient_id !== this.participantID) {
+            return;
+          }
+          const change2 = base64ToBytes(record.message_base64);
+          changes.push(change2);
+          acceptedHashes.push(decodeChange2(change2).hash);
+        }
+        [replica] = applyChanges(replica, changes);
+        appliedCursor = nextCursor;
+        if (messages.length < 256) {
+          break;
+        }
+      }
+      if (!this.connected || !this.initialSyncReady || this.pendingChanges > 0 || this.syncInFlight || this.syncRetryBlocked || getMissingDeps(replica, acceptedHashes).length > 0 || JSON.stringify(getHeads(replica).sort()) !== JSON.stringify(getHeads(this.doc).sort())) {
+        return;
+      }
+      if (relayState.snapshot_present && acceptedHashes.length === 0) {
+        saved = true;
+        return;
+      }
+      const response = await this.publishSnapshot(appliedCursor, replica);
+      saved = response.ok;
+      if (!saved && response.status !== 409) {
+        throw new Error(`snapshot POST failed: ${response.status}`);
+      }
+    } finally {
+      this.snapshotRefreshInFlight = false;
+      this.snapshotRefreshPending ||= !saved;
+    }
+  }
+  async publishSnapshot(appliedCursor, replica) {
+    return fetch(`${this.basePath}/snapshot`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -32179,13 +32238,11 @@ var AutomergeRelayClient = class {
       },
       body: JSON.stringify({
         participant_id: this.participantID,
-        text_base64: bytesToBase64(new TextEncoder().encode(this.getText())),
-        replica_base64: bytesToBase64(this.getReplicaBytes())
+        text_base64: bytesToBase64(new TextEncoder().encode(replica.content?.toString() || "")),
+        replica_base64: bytesToBase64(save(replica)),
+        applied_cursor: appliedCursor
       })
     });
-    if (!response.ok) {
-      throw new Error(`snapshot POST failed: ${response.status}`);
-    }
   }
   async receive(record) {
     const previous = clone(this.doc);
@@ -33408,7 +33465,6 @@ var state = {
   metadata: normalizeMetadataRecord("demo", {}),
   traceEntries: [],
   tracePollTimer: null,
-  snapshotBackfillPending: false,
   peerDelivery: []
 };
 participantEl.textContent = state.participantID;
@@ -33591,7 +33647,7 @@ async function bootDocument(documentID) {
     updateReplicaEvidence();
     updateDerivedTitle(text);
     renderPreview();
-    maybeBackfillSnapshot(relayState, true);
+    relay.requestSnapshotRefresh();
   });
   relay.on("status", (status) => {
     renderStatus(status);
@@ -33626,6 +33682,9 @@ async function bootDocument(documentID) {
       if ((latestRelayState.next_offset || 0) > relay.offset || relay.pendingChanges > 0) {
         await relay.reconcile();
       }
+      if (state.relay === relay) {
+        await relay.flushSnapshotRefresh(latestRelayState);
+      }
     }).catch((error) => showToast(`relay state refresh failed: ${error.message}`));
   }, 350);
   awareness.connect().catch((error) => {
@@ -33645,7 +33704,9 @@ async function bootDocument(documentID) {
     await refreshMetadata(documentID);
     await applySeedIfNeeded(documentID, relayState);
   }
-  maybeBackfillSnapshot(relayState);
+  if (!relayState.snapshot_present) {
+    relay.requestSnapshotRefresh();
+  }
   if (!embedded) {
     await refreshPublished(documentID);
     await searchMetadataCatalog(false);
@@ -33663,23 +33724,6 @@ async function applySeedIfNeeded(documentID, relayState) {
   state.editor.setText(seed);
   registry.registerSeedContent(documentID, "");
   registry.touchEdited(documentID);
-}
-function maybeBackfillSnapshot(relayState, forceCurrentReplica = false) {
-  if (relayState.snapshot_present && !state.relay.initialSyncReady || state.relay.pendingChanges > 0 || state.relay.syncRecovering) {
-    return;
-  }
-  if (!forceCurrentReplica && relayState.snapshot_present || state.relay.getText() === "") {
-    return;
-  }
-  if (state.snapshotBackfillPending) {
-    return;
-  }
-  state.snapshotBackfillPending = true;
-  state.relay.publishSnapshot().then(() => {
-    relayState.snapshot_present = true;
-  }).catch((error) => showToast(`Snapshot publish failed: ${error.message}`)).finally(() => {
-    state.snapshotBackfillPending = false;
-  });
 }
 async function loadRelayState(basePath) {
   const response = await fetch(`${basePath}/state`, {

@@ -686,3 +686,59 @@ The fixture exited 0 in 10.20s (package 10.209s), and `errcheck ./...` exited 0.
 The run used the approved `/tmp/jj169b-nvim-browser-recovery.SILF4axD` root for its archive, node state, browser profiles, caches, and logs. After the processes exited, removal was verified (exit 0). Existing acceptance assertions and DI-mafan, DI-bulur, and DI-dirav were preserved.
 
 Next: Review the scoped DI-pataz regression for commit. Snapshot freshness and remaining direct-DTLS acceptance stay open under DR-rubaj.
+
+## Single-session snapshot freshness diagnostic under DR-rubaj
+
+Ran once from `7242c166305ba697201f85c9c1bff343c8497b87` with pinned dependencies, a fictional document, one local node and one fresh Chrome session. Test-only logging and the diagnostic fixture lived solely in the private archive. No product code, existing assertions, or snapshot cursor contract changed in the checkout. The earlier stopped trace remains unrun.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestSnapshotFreshnessSingleSessionDiagnostic$' -count=1 -v -timeout=60s
+```
+
+The node started at saved snapshot cursor 1 with one later accepted document record at offset 1. Its starting log head was 2. Times below are Chrome `performance.now()` values, rounded to a tenth of a millisecond.
+
+| Time | Observed event |
+| --- | --- |
+| 729.8 ms | Browser received the one-record feed with next cursor 2 before `sync-ready`. |
+| 765.8 ms | The accepted suffix rendered as `Fictional text after suffix`. Its document event requested a forced snapshot refresh at browser cursor 1. Readiness was false, no edits were unacknowledged, recovery was inactive, and no publication was in flight. |
+| 768.5 ms | Refresh returned on `existing_snapshot_before_ready`. |
+| 790.4 ms | `sync-ready` set readiness true with browser cursor 2. |
+| 835.5–835.6 ms | Startup requested a non-forced refresh at cursor 2 and returned on `existing_snapshot_nonforced`. |
+| End of observation | No client publication started and the server received zero snapshot POSTs. The on-disk snapshot still held `Fictional text before suffix` at cursor 1. Chrome displayed the suffix text. The server's global log head was 9. |
+
+The diagnostic exited 0 in 5.09s (package 5.106s). This confirms the startup deferral followed by a skipped refresh in this controlled session. The run did not exercise pending local edits, a concurrent snapshot publication, or the earlier browser/Neovim scenarios. No restart-recovery proof was repeated.
+
+Proposed correction for review: keep a document-scoped refresh pending when the guard defers it, then re-evaluate after accepted-feed catch-up and any local acceptance. Only publish once the replica and cursor describe the same accepted prefix under DI-mafan. Preserve suppression during unacknowledged edits. A regression should force the observed feed-before-ready ordering, verify the saved snapshot advances after catch-up, and exercise a newer accepted record during publication. The current snapshot API has no caller-supplied cursor; any change to that contract needs a separate decision. No correction was implemented.
+
+The isolated processes exited and `/tmp/jj169b-snapshot-freshness.32BvhJC7` was removed and verified absent (exit 0). The Pion comparison remains not run. DR-rubaj stays open for snapshot freshness and broader acceptance.
+
+Next: Review the pending-refresh behavior and its regression before changing product code.
+
+## DI-tonad checked snapshot refresh verification
+
+Implemented intake A–C from [TE-sotoh](../thought-experiments/TE-sotoh-deferred-snapshot-refresh.md) against `7242c166305ba697201f85c9c1bff343c8497b87`. The browser retains a refresh on its document relay, replays the durable snapshot and accepted suffix, and sends the reconstructed replica and its inclusive replay cursor only when they match the ready browser without unresolved local edits. It keeps one checked publication in flight and never retries through the legacy cursorless path. The checked endpoint authorizes the mutation and serializes cursor validation and save with document acceptance. The legacy endpoint path, dependencies, and DTLS exchange are unchanged.
+
+The isolated archive used the following commands. The generated `web/app.js` in the working checkout is byte-identical to the bundle the browser fixtures ran.
+
+```sh
+# From web/ in the archive
+npm run build
+npm test
+# From the archived Go module
+GRID_EDITOR_RECONNECT_PROOF=1 go test -mod=readonly -modcacherw ./service \
+  -run '^(TestCheckedSnapshotCursor|TestServerStoresLoopbackSnapshot|TestHeadlessBrowserPublishesDeferredSnapshotAfterCatchUp|TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed|TestHeadlessBrowsersRecoverFromOlderSnapshotAfterRelayRestart|TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart|TestPostSyncReturnsFirstLocalReceiptAcrossRetryAndRestart)$' \
+  -count=1 -v -timeout=180s
+go test -mod=readonly -modcacherw ./service \
+  -run '^TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart$' -count=1 -v -timeout=60s
+GOFLAGS=-modcacherw errcheck ./...
+```
+
+- **New browser checks passed.** Startup deferral saved the expected replica prefix (1.89s). With another document record accepted before the in-flight POST took the lock, the request returned `409`, preserved the previous snapshot, and retried after catch-up with the correct replica and cursor (2.49s). The fixture passed in 4.49s.
+- **Checked endpoint and legacy checks passed.** Covered omission versus zero, malformed and future cursors, valid and denied/mismatched authorization, identical and conflicting same-cursor retries, the inclusive conflict boundary, durable preservation on `409`, unrelated log gaps, cursor regression, and the legacy response.
+- **DI-mafan controls passed in the final group.** Both browsers and replay agreed on seven accepted records. In the restart case both reopened browsers started at cursor 15 and replayed four later records. The fixture deliberately holds checked writes once it captures the older online snapshot, including during fresh-browser startup. This keeps the older-snapshot setup reproducible, leaves cursorless writes observable, and preserves every existing assertion. The initial archive lacked the sidecar initializer's modules. After supplying the installed pinned modules, the first restart-control run observed a legitimate checked refresh advance the snapshot from cursor 15 to 21, which prompted the fixture-only hold. The first-receipt deduplication check passed.
+- **DI-pataz passed individually, with a group-run failure recorded separately.** The final Go group exited 1 in 27.103s because the DI-pataz fixture timed out waiting for the initial browser edit to reach the Neovim sidecar after a direct-peer receipt deadline. That attempt did not reach restart/replay assertions. Its individual rerun on the same final files exited 0 in 9.56s. It reopened from stale snapshot cursor 5, retained the exact Neovim record at offset 6, and rendered the recovered text in a fresh browser with B offline. No change was made to the DI-pataz test body or DTLS behavior.
+- **Build and static checks passed.** The focused JavaScript file passed 11 tests, the browser JavaScript suite passed all 102 tests, and `errcheck ./...` and `git diff --check` exited 0.
+
+The processes exited and `/tmp/jj169b-snapshot-refresh.VzeTVeiE` was removed and verified absent (exit 0). The full Go suite and Pion comparison did not run. DR-rubaj remains open for review and broader direct-DTLS acceptance.
+
+Next: Review the scoped DI-tonad diff before committing.
