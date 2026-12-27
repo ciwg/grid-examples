@@ -1,5 +1,9 @@
 # TODO
 
+- [ ] Existing Ex3.5 direct-DTLS acceptance work, `ditaz.2` and `ditaz.3` in the
+  [parent TODO](../../TODO/TODO-ditaz-ex3-dtls-grid-editor.md). See
+  [DR-rubaj](../../DR/DR-rubaj-ex3-5-dtls-acceptance-proof-gap.md) and the
+  [verification record](../docs/coordination-169/editor-comparison-status.md).
 - [ ] maduh - Grid TUI Bubbles usability components - `TODO/TODO-maduh-grid-tui-bubbles-usability.md`
 - [x] tafog - Grid TUI Huh launch form - `TODO/TODO-tafog-grid-tui-huh-launch-form.md`
 - [ ] gahin - Grid TUI menus - `TODO/TODO-gahin-grid-tui-menus.md`

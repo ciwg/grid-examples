@@ -103,15 +103,71 @@ routes the direct path through a test-only UDP proxy that drops a datagram,
 starts the receiver only after the first browser edit, restarts that receiver,
 and verifies the browser's persisted envelopes converge without duplication.
 
-The real-browser tests use Chrome DevTools automation rather than Chrome's
-virtual-time DOM dump: WebRTC needs wall-clock ICE and DTLS timers before its
-DataChannels are usable. The harness waits for both WebRTC channels and the
-editable CodeMirror surface, then exits Chrome cleanly before test cleanup.
+The real-browser tests use Chrome DevTools automation with wall-clock ICE
+and DTLS timers. The harness waits for both WebRTC channels and the editable
+CodeMirror surface. It reports action and teardown errors separately. Chrome
+cleanup allows two seconds for graceful close and up to three seconds for
+the owned allocator to join within the fixture budget. Sources: `DI-zogub`,
+`DI-fozut`.
 Run the exact browser/direct-node acceptance group with:
 
 ```bash
 go test ./service -run 'TestHeadlessBrowser(EditorsConvergeThroughDirectDTLS|AndNeovimConvergeThroughDirectDTLS|DirectDTLSRetriesAfterReceiverRestart)' -count=1
 ```
+
+### Current reconnect and restart regressions
+
+Run the local-relay reconnect proofs with Chrome installed. These two tests
+are opt-in and use fictional content. They require both browser texts to
+match independent accepted-feed replay, including after restarting from an
+older snapshot. Pending edits are scoped to an open tab. The Go receipt and
+browser JavaScript tests also cover duplicate retries, lost acknowledgments,
+and preserving pending edits when sending fails or authorization expires.
+Source: `DI-mafan`.
+
+```bash
+GRID_EDITOR_RECONNECT_PROOF=1 go test ./service -run '^TestHeadlessBrowsers(ReplayOfflineEditsIntoAcceptedFeed|RecoverFromOlderSnapshotAfterRelayRestart)$' -count=1 -v
+go test ./service -run '^TestPostSyncReturnsFirstLocalReceiptAcrossRetryAndRestart$' -count=1
+(cd web && npm test)
+```
+
+For live snapshot freshness, the HTTP and browser checks cover startup
+deferral, acknowledgment gating, in-flight publication conflicts, cursor
+validation and idempotency, and preservation of the prior snapshot on
+conflict. The cold-restart test compares the exact accepted Neovim record
+and its inclusive replay boundary, then checks fresh-browser rendering with
+the old browser closed and the other node offline. A deliberately stale
+snapshot and successful recovery are reported separately. Sources:
+`DI-tonad`, `DI-pataz`.
+
+```bash
+go test ./service -run '^(TestCheckedSnapshotCursor|TestHeadlessBrowserPublishesDeferredSnapshotAfterCatchUp)$' -count=1 -v
+go test ./service -run '^TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart$' -count=1 -v
+```
+
+Run the direct-DTLS transport, durable queue, and test harness checks from
+the exercise root. The packet-loss proxy tests cover retiring a failed flow,
+preserving a replacement, surfacing shared-listener errors, and accepting
+the exact envelope once after same-endpoint and same-identity restart. The
+browser-restart fixture checks persistence, the receiving node's accepted
+feed, and final rendering. Sources: `DI-bulur`, `DI-dirav`, `DI-hufif`,
+`DI-parul`.
+
+```bash
+go test ./transport -run '^Test(DTLSSend(ReturnsPeerReceipt|TimesOutWaitingForReceipt|CancelsWaitingForReceipt)|DTLSReceiver(WaitsForSenderClose|SkipsWaitAfterReceiptWriteFailure))$' -count=1 -v
+go test ./service -run '^Test(DirectDTLS(ReceiptTimeoutPreservesQueuedEnvelope|ShutdownWaitsForUDPRelease|QueuesNewEnvelopeBetweenAttemptsAndDeliversAfterRestart)|PeerDeliveryPagePreservesRacingAppend|DTLSDeliveryLedgerAddPreservesStateOnWriteFailure)$' -count=1 -v
+go test ./service -run '^Test(PacketLossProxy(ContinuesAfterUpstreamWriteFailure|PreservesReplacement|ReportsSharedListenerFailure|DeliversAfterReceiverRestart)|CloseHeadlessBrowser)$' -count=1 -v -timeout=90s
+go test ./service -run '^TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart$' -count=1 -v -timeout=90s
+```
+
+The [coordination report](coordination-169/editor-comparison-status.md)
+records the original proxy failure, candidate regression passes, the
+individual browser-restart pass, and full-check outcomes separately. The
+[full check at 71b4c8c](coordination-169/editor-comparison-status.md#full-make-check-at-71b4c8c)
+passed. The earlier failed runs remain recorded.
+[DR-rubaj](../../DR/DR-rubaj-ex3-5-dtls-acceptance-proof-gap.md) remains
+open. The incomplete-frame issue remains open, and the Pion version
+comparison has not run.
 
 ### Scriptable meeting-document lifecycle
 

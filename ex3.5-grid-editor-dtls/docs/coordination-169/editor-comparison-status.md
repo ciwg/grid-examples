@@ -1078,3 +1078,29 @@ The earlier instrumented suite and original `make check` remain failed. The inco
 Verified no owned test, browser, or check process referenced `/tmp/jj169b-proxy-retirement.vvAwiXw6`. Removed it after recording the results and verified its absence (exit 0).
 
 Next: Review the four-file diff and the separate baseline, candidate, and unchanged browser-fixture outcomes before committing DI-parul.
+
+### Full make check at 71b4c8c
+
+Ran unchanged `make check` once from a clean archive of pushed DI-parul revision `71b4c8cf4fb7530c63f97252ecdc15bb1fc8842b`. The remote branch `origin/jj/collab-editor-scriptable-lifecycle` matched that commit. Go 1.24.13, Node 22.22.1, Chrome 158.0.8127.36, Neovim 0.9.5, and Pion DTLS v3.1.15 matched the earlier check. Installed dependency copies matched 27 browser and four sidecar lockfile versions, with the local awareness package copied within the archive. The run used the same offline Go proxy and `GOFLAGS="-mod=readonly -modcacherw"` setup. The recipe, default test concurrency, assertions, and timeouts stayed unchanged.
+
+The first setup under `/tmp/jj169b-make-check-71b4c8c.bqUArS8q` stopped while copying dependencies with `No space left on device`. It never invoked `make check`. The partial directory was removed and verified absent. The actual run used the approved lab filesystem root.
+
+```sh
+make check
+```
+
+Started 2026-12-27 at 03:31:15 UTC and finished at 03:34:21 UTC, 186 seconds, exit **0**.
+
+| Stage | Result |
+| --- | --- |
+| `go vet ./...` | Passed. |
+| `go test ./...` | Passed. The `service` and `transport` packages finished in 140.222s and 16.111s respectively. No failing test or package timeout was reported. |
+| `errcheck ./...` | Passed. |
+| `cd web && npm test && npm run build` | 102 tests passed, zero failures or skips. The browser bundle built inside the archive. |
+| `cd cmd/grid-nvim-sidecar && npm run build` | The sidecar bundle built inside the archive. |
+
+There were no failing boundaries in this invocation. The original failed `make check` at `15e3b8b`, the later instrumented failures, and the original-helper control failure remain recorded separately. A single passing full check at `71b4c8c` does not resolve the intermittent incomplete-frame issue. The default recipe did not opt in to the DI-mafan browser reconnect proofs, run the Pion comparison, or run the current-revision physical two-host aggregate. DR-rubaj remains open.
+
+Verified that no fixture process remained associated with `/home/jj/lab/.jj169b-make-check-71b4c8c.W5inEwhz`, removed it after recording the results, and verified its absence (exit 0). No production source, test source, dependency, or tracked bundle changed during the check.
+
+Next: Keep the passing full check with DI-parul as current local evidence and retain the unresolved incomplete-frame and two-host items under DR-rubaj.

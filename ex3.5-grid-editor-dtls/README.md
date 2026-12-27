@@ -802,3 +802,15 @@ Use these as the main reading path after this README:
 
 See the [testing guide](docs/testing.md) for the complete verification command
 set and the distinct claims covered by each test layer. Source: `DI-tajin`.
+
+The [reconnect and restart regressions](docs/testing.md#current-reconnect-and-restart-regressions)
+cover pending edits in an open tab, replay of accepted changes after relay
+restart, and checked live snapshot publication. The pending submission
+queue lives in the open tab's memory. Sources:
+`DI-mafan`, `DI-tonad`.
+
+For local and two-host qualification, see
+[DR-rubaj](../DR/DR-rubaj-ex3-5-dtls-acceptance-proof-gap.md) and the
+[coordination report](docs/coordination-169/editor-comparison-status.md).
+The report records the packet-loss proxy fixture checks under `DI-parul`
+and the full-check outcomes.

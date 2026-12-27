@@ -58,6 +58,46 @@ signed invitations out of band and carry signed envelopes directly over
 fingerprint-pinned DTLS/UDP; this is an implementation-local transport choice,
 not a new peer-visible protocol. Source: `DI-pirov`.
 
+### Local relay reconnect and live snapshots
+
+An open browser tab keeps unsent Automerge changes in memory in creation
+order. It clears a pending change only when a matching receipt or accepted
+feed record confirms it. After authorization, the relay atomically finds or
+appends the submission under the same lock, so retrying an already accepted
+change returns its existing record. A rejected or expired grant pauses
+sending while the edits remain pending in the tab. To reopen an older saved
+replica, the browser replays the accepted suffix from its saved cursor.
+Source: `DI-mafan`.
+
+The browser keeps a pending live snapshot refresh for the document through
+startup and catch-up, waits for local acknowledgment, and allows one upload
+at a time. It supplies `applied_cursor` to
+`POST /api/local/documents/{id}/snapshot`. The replica contains the accepted
+document changes before the cursor, and replay starts at the cursor. The
+relay checks that inclusive boundary under its acceptance lock. An upload
+that would omit a newer accepted change for the same document or regress
+the cursor returns HTTP 409, as does a conflicting same-cursor retry. The
+prior snapshot is preserved, and unrelated log gaps are allowed. An
+identical same-cursor retry succeeds, explicit zero is checked, and
+omission retains legacy behavior. The browser retries a conflict after
+catch-up with a checked cursor. Source: `DI-tonad`.
+
+### Direct-peer delivery and restart
+
+Direct DTLS uses a five-second handshake deadline and a separate five-second
+deadline for writing the request and reading the full receipt. A failed
+exchange leaves the exact envelope pending. After writing a complete
+receipt, the receiver waits up to one second for sender closure, with
+shutdown able to cancel the wait. Same-endpoint restart requires confirmed
+UDP release. The delivery worker rescans between bounded attempts and
+commits the durable scan cursor and queued entries together. The current
+send batch, causal eligibility, and retry cadence are preserved. Sources:
+`DI-bulur`, `DI-dirav`, `DI-hufif`.
+
+The [testing guide](testing.md#current-reconnect-and-restart-regressions)
+distinguishes these delivery checks from the browser fixture's packet-loss
+proxy and the open direct-DTLS qualification under DR-rubaj.
+
 ## Public versus internal boundaries
 
 Public, PromiseGrid-facing:
