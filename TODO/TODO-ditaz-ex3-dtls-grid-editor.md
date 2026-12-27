@@ -196,6 +196,18 @@
 - Constraints: Gate on matching local acceptance and verified catch-up. Allow one publication at a time, keep later work pending, and never fall back to cursorless publication. Distinguish omission from explicit zero. Validate authorization, reject malformed or future cursors, reject regression and conflicting same-cursor retries, and require byte-for-byte replica and text identity for equal-cursor success. A newer accepted document record conflicts without changing the saved snapshot; unrelated gaps are allowed. Preserve legacy callers, DI-mafan, DI-pataz, and direct DTLS behavior.
 - Affects: `web/src/main.js`, `web/src/automerge-relay.js`, `web/app.js`, `service/server.go`, `service/app.go`, and the three approved regression files in TE-sotoh. Verify within one `/tmp/jj169b-snapshot-refresh.*` root and record results in the coordination report. No commit before review.
 
+
+### DI-hufif
+
+- ID: DI-hufif
+- Date: 2026-12-27 02:14:22 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Lock intake items 1–5 in [TE-lorad](../ex3.5-grid-editor-dtls/docs/thought-experiments/TE-lorad-dtls-queue-admission-between-sends.md) under DR-rubaj and TODO ditaz.2 and ditaz.3. Rescan for durable admission between bounded sends without expanding the fixed send batch. Use the implementation and test names in the intake and existing descriptive conventions for local variables.
+- Intent: Admit an accepted edit to the durable peer queue before the current serial send pass ends, while preserving the conditions under which it may be sent.
+- Constraints: Preserve fixed batch, offset order and eligibility, retry cadence and history, exact envelope bytes and CID, accepted-receipt semantics, wire format, and DI-bulur and DI-dirav deadlines and shutdown. Derive the scan cursor from the same log view as the staged entries and commit the queue and cursor together. Failed persistence must leave both committed disk state and memory unchanged. This is an admission improvement and does not establish browser-restart delivery within its existing deadline.
+- Affects: `service/dtls_peer.go`, `service/app.go`, `service/dtls_delivery_state.go`, `service/dtls_peer_test.go`, and new `service/dtls_delivery_state_test.go`. Verify within one private `/tmp/jj169b-dtls-admission.*` runtime root, record results in the coordination report, and leave changes uncommitted for review. DR-rubaj stays open.
+
 ## Work items
 
 - [x] ditaz.1 Copy Ex3 into the approved experimental directory.

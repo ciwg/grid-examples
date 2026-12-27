@@ -9,13 +9,16 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/service"
+	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/store"
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/transport"
 )
 
@@ -603,6 +606,151 @@ func TestDirectDTLSPersistentQueueSkipsBlockedEnvelopeAndRetriesAfterRestart(t *
 	if allDeliveries[0].MessageBase64 != base64.StdEncoding.EncodeToString([]byte{2}) || allDeliveries[1].MessageBase64 != base64.StdEncoding.EncodeToString([]byte{1}) {
 		t.Fatalf("delivery order or deduplication mismatch: %#v", allDeliveries)
 	}
+}
+
+func TestDirectDTLSQueuesNewEnvelopeBetweenAttemptsAndDeliversAfterRestart(t *testing.T) {
+	rootA := t.TempDir()
+	appA := newLifecycleApp(t, rootA)
+	appB := newLifecycleApp(t, t.TempDir())
+	for _, change := range []string{"AQ==", "Ag=="} {
+		if _, err := appA.PostSync("demo", "alice", "", change, "browser", "", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initial, _ := appA.PeerEntriesSince(0, 4)
+	if len(initial) != 2 {
+		t.Fatalf("fixture needs two initial envelopes, got %d", len(initial))
+	}
+	identity, _, _, err := transport.NewDTLSIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := transport.DTLSListen("127.0.0.1:0", identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := service.DTLSPeerInvite{
+		Endpoint: listener.Addr().String(), CertificateBase64: base64.StdEncoding.EncodeToString(identity.DER), CertificateFingerprint: identity.Fingerprint,
+	}
+	ctxReceiver, cancelReceiver := context.WithCancel(context.Background())
+	var delivering atomic.Bool
+	attempts := make(chan string, 8)
+	release := make(chan struct{})
+	releaseStalls := sync.OnceFunc(func() { close(release) })
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- transport.DTLSServe(ctxReceiver, listener, func(payload []byte) ([]byte, error) {
+			if !delivering.Load() {
+				attempts <- string(payload)
+				<-release
+				return []byte("retry"), nil
+			}
+			return []byte("accepted"), appB.IngestRawBase64(string(payload))
+		})
+	}()
+	defer func() {
+		releaseStalls()
+		cancelReceiver()
+		if err := <-serveDone; err != nil {
+			t.Errorf("close test receiver: %v", err)
+		}
+	}()
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	nodeA, err := appA.StartDTLSPeerDelivery(ctxA, service.DTLSPeerConfig{ListenEndpoint: "127.0.0.1:0", Peers: []service.DTLSPeerInvite{peer}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForAttempt := func(want store.Entry) {
+		t.Helper()
+		select {
+		case payload := <-attempts:
+			if payload != want.RawBase64 {
+				t.Fatalf("attempted envelope differed from expected CID %s at offset %d", want.EnvelopeCID, want.Offset)
+			}
+		case <-time.After(8 * time.Second):
+			t.Fatalf("did not observe send attempt for CID %s", want.EnvelopeCID)
+		}
+	}
+	waitForAttempt(initial[0])
+	accepted, err := appA.PostSync("demo", "alice", "", "Aw==", "browser", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := appA.PeerEntriesSince(accepted.Offset, 1)
+	if len(entries) != 1 || entries[0].EnvelopeCID != accepted.EnvelopeCID {
+		t.Fatal("new edit is missing from the accepted log")
+	}
+	// Intent: Observe the ledger after the first send's deadline and while the
+	// second original entry holds the fixed batch open. Source: DI-hufif.
+	waitForAttempt(initial[1])
+	ledgerPath := filepath.Join(rootA, "dtls", "peers", identity.Fingerprint+".json")
+	contents, err := os.ReadFile(ledgerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ledger struct {
+		ScanOffset uint64 `json:"scan_offset"`
+		Pending    map[string]struct {
+			Entry       store.Entry
+			Attempts    uint64
+			LastError   string `json:"last_error"`
+			LastAttempt string `json:"last_attempt"`
+		}
+	}
+	if err := json.Unmarshal(contents, &ledger); err != nil {
+		t.Fatal(err)
+	}
+	first := ledger.Pending[initial[0].EnvelopeCID]
+	newEntry := ledger.Pending[accepted.EnvelopeCID]
+	if ledger.ScanOffset != accepted.Offset+1 || newEntry.Entry != entries[0] || newEntry.Attempts != 0 || len(ledger.Pending) != 3 ||
+		first.Entry != initial[0] || first.Attempts != 1 || first.LastError == "" || first.LastAttempt == "" {
+		t.Fatalf("in-flight pass did not durably admit the exact edit and preserve retry history: cursor=%d pending=%d", ledger.ScanOffset, len(ledger.Pending))
+	}
+	cancelA()
+	waitForDTLSPeerShutdown(t, nodeA)
+	select {
+	case <-attempts:
+		t.Fatal("another envelope entered the fixed send batch before shutdown")
+	default:
+	}
+	retained, err := os.ReadFile(ledgerPath)
+	if err != nil || string(retained) != string(contents) {
+		t.Fatalf("shutdown changed the persisted pending state: %v", err)
+	}
+
+	delivering.Store(true)
+	releaseStalls()
+	restartedA := newLifecycleApp(t, rootA)
+	ctxRestart, cancelRestart := context.WithCancel(context.Background())
+	defer cancelRestart()
+	restarted, err := restartedA.StartDTLSPeerDelivery(ctxRestart, service.DTLSPeerConfig{ListenEndpoint: "127.0.0.1:0", Peers: []service.DTLSPeerInvite{peer}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Intent: Observe the restarted sender across existing bounded retries.
+	// The wait here does not set or extend any transport deadline. Source: DI-hufif.
+	deadline := time.Now().Add(20 * time.Second)
+	received := appB.SyncFeed("demo", 0, 16).Messages
+	for len(received) < 3 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+		received = appB.SyncFeed("demo", 0, 16).Messages
+	}
+	if len(received) != 3 {
+		t.Fatalf("restarted receiver accepted %d records, want 3", len(received))
+	}
+	count := 0
+	for _, record := range received {
+		if record.EnvelopeCID == accepted.EnvelopeCID && record.MessageBase64 == accepted.MessageBase64 {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("restarted sender delivered %d exact records for CID %s, want one", count, accepted.EnvelopeCID)
+	}
+	t.Logf("queued CID %s at offset %d with scan cursor %d before the original batch ended; receiver accepted it once after restart", accepted.EnvelopeCID, accepted.Offset, ledger.ScanOffset)
+	cancelRestart()
+	waitForDTLSPeerShutdown(t, restarted)
 }
 
 func TestDirectDTLSPersistentQueueSkipsOversizedEnvelope(t *testing.T) {

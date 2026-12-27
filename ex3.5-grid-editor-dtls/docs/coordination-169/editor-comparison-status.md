@@ -742,3 +742,87 @@ GOFLAGS=-modcacherw errcheck ./...
 The processes exited and `/tmp/jj169b-snapshot-refresh.VzeTVeiE` was removed and verified absent (exit 0). The full Go suite and Pion comparison did not run. DR-rubaj remains open for review and broader direct-DTLS acceptance.
 
 Next: Review the scoped DI-tonad diff before committing.
+
+## Browser-to-browser acceptance checkpoint at `4796aa05`
+
+The original `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` passed individually on `4796aa05aa706725c4dd5a3c58e08600e887eb78` in 10.75s (package 10.766s, exit 0). The fixture body matched the earlier failing revision byte for byte.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserEditorsConvergeThroughDirectDTLS$' -count=1 -v -timeout=90s
+```
+
+- **Accepted feed passed.** Node A reached the required two accepted document records.
+- **Rendering passed.** Reopened Browser A displayed Browser B's exact edited text.
+- **Snapshot persistence passed.** Node A's saved snapshot contained Browser B's exact edited text. This is the same assertion that failed at `8dc24c9b`.
+
+The run logged one DTLS receipt deadline and two receiver frame EOFs. No code or fixture changed. Cleanup verified removal of the private run root. This focused checkpoint does not close DR-rubaj or qualify the full Go suite. The Pion comparison remains not run.
+
+### Individual mixed-editor, loss/restart, and shutdown checks
+
+Ran each unchanged fixture in a separate Go test process from one clean archive of `4796aa05aa706725c4dd5a3c58e08600e887eb78` with pinned dependencies and fictional data. The browser and sidecar processes used isolated local node roots and browser profiles.
+
+```sh
+for fixture in TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS \
+  TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart \
+  TestDirectDTLSRetriesAfterLossAndReceiverRestart \
+  TestDirectDTLSShutdownWaitsForUDPRelease; do
+  go test -mod=readonly -modcacherw ./service -run "^${fixture}$" -count=1 -v -timeout=90s
+done
+```
+
+| Fixture | Individual result | Acceptance, rendering, and persistence | Transport observations |
+| --- | --- | --- | --- |
+| `TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS` | Passed, 5.67s (exit 0) | Browser-to-sidecar edit, return acceptance on both nodes, and the reopened Chrome rendering passed. The fixture has no durable snapshot assertion. | No DTLS errors logged. |
+| `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` | Failed, 27.02s (exit 1) | Both sender snapshot assertions passed, the proxy confirmed a dropped datagram, and B rendered the first edit. The receiver rebound, then B reached only one of the required two accepted records (`service/browser_startup_test.go:1043`). Final B rendering was not reached. The fixture does not assert saved snapshot text on B. | One receipt deadline, one receiver frame EOF, and two handshake deadlines. The handshake deadlines preceded the post-restart feed failure. |
+| `TestDirectDTLSRetriesAfterLossAndReceiverRestart` | Passed, 0.52s (exit 0) | The receiver reached one accepted record after becoming available and two after the confirmed same-endpoint restart. The fixture asserts feed counts. | No DTLS errors logged. |
+| `TestDirectDTLSShutdownWaitsForUDPRelease` | Passed, 0.11s (exit 0) | Repeated same-port rebinds passed, including shutdown while an accepted handler was blocked and after a complete receipt while the receiver awaited sender close. The restart subtest verified exact accepted envelope identities in the reopened feed. The fixture has no document snapshot assertion. | Eight receiver frame EOFs in the intentional partial-frame cancellation loop and one `dtls fatal: conn is closed` receipt write during intentional shutdown. |
+
+The per-fixture commands continued after the failed browser loss/restart test. No product code, fixture, or dependency changed. Cleanup verified `/tmp/jj169b-dtls-acceptance-4796.RgtC7EKD` was absent after the processes exited. The full suite and Pion comparison did not run. DR-rubaj remains open for broader qualification.
+
+Next: Review the isolated browser restart failure at the receiver acceptance boundary.
+
+### CID diagnostic for the missing browser restart edit
+
+Ran the same browser loss/restart fixture once at `4796aa05aa706725c4dd5a3c58e08600e887eb78` in `/tmp/jj169b-browser-restart-cid.mxCycdTn`. The run used pinned dependencies, the existing assertions and 90-second limit, and test-archive observations only. The observer recorded successful durable queue additions, each send start/result with its CID, restart markers, and A/B feed snapshots. It did not change retries, deadlines, or delivery behavior.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart$' -count=1 -v -timeout=90s
+```
+
+The fixture failed in 29.76s (package 29.773s, exit 1). After B restarted it had one of two expected accepted records. Independent replay of A's feed identified the record that changes the document `browser-dtls-recovery` from the original browser edit to `browser edit persisted while receiver restarted`. The accepted record belonged to `browser-alice`, had offset **9**, CID `bafkreiaj3jvscr55gegb3sya2yywaefm7vw4byo7nucssvpssg6otehd54`, and change SHA-256 `72782e26197170d9e71bd25a951c8bd5546e433b24a885c01b2c9836f05918e0`. A accepted it at `02:05:28.751503003` UTC on December 27 and saved snapshot cursor 10.
+
+| UTC time | Trace |
+| --- | --- |
+| `02:05:28.704769`–`02:05:28.704900` | The previous scan persisted offsets 5–8 and set the next scan cursor to 9, before the second document edit was accepted. |
+| `02:05:28.704924` | Send began for offset 5, CID `bafkreict2ppluxdeckor7axgphwmxegsmpyxuazwsjkzyuwiv5zc6q6uqi`. It was already in flight when A accepted offset 9. |
+| `02:05:29.912408` | B rebound after confirmed shutdown. |
+| `02:05:33.705672` and `02:05:38.707042` | Sends for offsets 5 and 6 ended in handshake deadlines. Offset 6 was CID `bafkreicz3xueqx4pjcbctrnxoy4gvkuhbjagbas74r7f6mgvq44o44kpk4`. Neither received an acceptance receipt. |
+| `02:05:41.928170` | At the failed assertion, the durable ledger still showed scan cursor 9 and pending offsets 5–8. Offset 9 was absent, with no queue-add or send event for its CID. B's post-restart feed still held only the first record, CID `bafkreib2wlhrocwzrr7i3q3tdttqddcixpc3io24zgk4y5gjgl7dujzxde` at B offset 3. |
+| `02:05:41.931480` | Send at offset 7, CID `bafkreib6347fglmcy5gwgxsousa2l276utgwmotwfesqh5mj6vuits7wg4`, ended with context cancellation during fixture cleanup. |
+
+The last confirmed boundary for the second edit's exact CID is A's durable acceptance and feed replay. The sender's serial pass was still handling the earlier batch and had not returned to the scan that would include offset 9 by the time the fixture failed. The handshake deadlines consumed time on earlier entries. No transport outcome was observed for the target CID itself, and no acceptance of that CID was observed on B. The run did not establish why the earlier handshakes timed out.
+
+The fixture exited and the approved private directory was removed after the sanitized evidence was recorded. Its absence was verified (exit 0).
+
+Next: Review queue scanning between bounded send attempts under DR-rubaj while preserving causal eligibility, durable retry state, and DI-bulur shutdown. No product-code change has been made.
+
+## DI-hufif admission-only DTLS verification
+
+[TE-lorad](../thought-experiments/TE-lorad-dtls-queue-admission-between-sends.md) items 1–5 are locked under DI-hufif. The worker takes a fixed, offset-ordered send batch as before. It rescans for durable admission after each completed attempt while active, and newly admitted work waits for the next pass. The scanner derives its page and cursor from one captured log view. The ledger stages the queue and cursor together and publishes them in memory only after the saved file is replaced. Existing envelopes, eligibility, retry history, receipt behavior, bounds, and shutdown are preserved.
+
+Ran each fixture individually in a clean archive of `4796aa05aa706725c4dd5a3c58e08600e887eb78` with the five scoped Go files copied in and the pinned modules unchanged. The command for each test below was `go test -mod=readonly -modcacherw ./service -run "^<fixture>$" -count=1 -v -timeout=60s`.
+
+| Fixture | Result | Evidence |
+| --- | --- | --- |
+| `TestPeerDeliveryPagePreservesRacingAppend` | Passed, 0.00s (package 0.021s) | The captured page did not skip the later append. The next page reached it across an ineligible gap, and a capped page stopped at the first unqueued eligible offset. |
+| `TestDTLSDeliveryLedgerAddPreservesStateOnWriteFailure` | Passed, 0.01s (package 0.024s) | Forcing the staging write to fail preserved the committed file byte for byte and left both the pending map and cursor unchanged. A successful retry preserved the earlier retry history and reopened with the new entry and cursor. |
+| `TestDirectDTLSQueuesNewEnvelopeBetweenAttemptsAndDeliversAfterRestart` | Final individual run passed, 10.05s (package 10.063s) | CID `bafkreiffbz26jnqm5etvbxpovnlfzvx3lczyh7z7dj6fays4znq7banbta` at offset 2 was queued with its exact envelope and scan cursor 3 before the original batch ended. It was not sent in that batch, survived sender restart, and was accepted once by B. |
+| `TestDirectDTLSRetriesAfterLossAndReceiverRestart` | Passed, 0.52s (package 0.521s) | Unchanged feed and same-endpoint restart assertions passed. |
+| `TestDirectDTLSShutdownWaitsForUDPRelease` | Passed, 0.12s (package 0.133s) | Both shutdown subtests passed. The partial-frame cancellation loop logged eight receiver EOFs and the interrupted receipt logged a closed-connection error. |
+| `TestDirectDTLSPersistentQueueSkipsBlockedEnvelopeAndRetriesAfterRestart` | Passed, 0.06s (package 0.070s) | Unchanged assertions verified that the later eligible envelope progressed and the earlier retry resumed after restart. |
+
+The first admission-regression run reached durable admission and verified the fixed batch, then timed out at the new test's initial five-second receiver observation wait (10.03s, exit 1). The final test gives the restarted receiver up to 20 seconds to observe existing bounded retries. No production deadline, retry rule, or assertion was changed. The passing run logged the intentional withheld-receipt deadline, two closed-connection receipt writes during shutdown, and a subsequent receipt deadline and receiver EOF before convergence.
+
+`GOFLAGS=-modcacherw errcheck ./...` and `git diff --check` exited 0 on the final changes. The tested Go files match the working copy. The private `/tmp/jj169b-dtls-admission.Dpr0Ir49` directory was removed and verified absent after all processes exited. The browser-restart fixture, full Go suite, and Pion comparison did not run. Earlier durable admission is verified. Delivery before the browser fixture's deadline remains open under DR-rubaj.
+
+Next: Review the scoped DI-hufif diff before committing.

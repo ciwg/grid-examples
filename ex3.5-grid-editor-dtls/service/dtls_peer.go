@@ -130,13 +130,11 @@ func (app *App) deliverDTLSPeer(ctx context.Context, identity transport.DTLSIden
 		if ctx.Err() != nil {
 			return
 		}
-		entries, nextOffset := app.PeerEntriesSince(ledger.scanOffset(), defaultFeedLimit)
-		if len(entries) > 0 {
-			if err := ledger.add(entries, nextOffset); err != nil {
-				log.Printf("grid dtls peer queue %s: %v", peerInvite.Endpoint, err)
-			}
-		}
-		for _, pending := range ledger.pending() {
+		app.scanPeerDeliveryQueue(ctx, ledger, peerInvite.Endpoint)
+		// Intent: Keep this pass fixed when a rescan admits new work. Only
+		// the next pass may schedule that work. Source: DI-hufif.
+		batch := ledger.pending()
+		for _, pending := range batch {
 			if ctx.Err() != nil {
 				return
 			}
@@ -161,17 +159,30 @@ func (app *App) deliverDTLSPeer(ctx context.Context, identity transport.DTLSIden
 				} else {
 					log.Printf("grid dtls peer delivery to %s: receipt %q", peerInvite.Endpoint, string(receipt))
 				}
-				continue
-			}
-			if err := ledger.markDelivered(pending.Entry.EnvelopeCID); err != nil {
+			} else if err := ledger.markDelivered(pending.Entry.EnvelopeCID); err != nil {
 				log.Printf("grid dtls peer delivery receipt record %s: %v", peerInvite.Endpoint, err)
 			}
+			app.scanPeerDeliveryQueue(ctx, ledger, peerInvite.Endpoint)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-deliveryTicker.C:
 		}
+	}
+}
+
+func (app *App) scanPeerDeliveryQueue(ctx context.Context, ledger *dtlsDeliveryLedger, endpoint string) {
+	if ctx.Err() != nil {
+		return
+	}
+	offset := ledger.scanOffset()
+	entries, nextOffset := app.peerDeliveryPage(app.log.EntriesSince(offset), offset, defaultFeedLimit)
+	if len(entries) == 0 || ctx.Err() != nil {
+		return
+	}
+	if err := ledger.add(entries, nextOffset); err != nil {
+		log.Printf("grid dtls peer queue %s: %v", endpoint, err)
 	}
 }
 

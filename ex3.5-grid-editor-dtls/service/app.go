@@ -942,11 +942,7 @@ func (app *App) PeerEntriesSince(offset uint64, limit int) ([]store.Entry, uint6
 	messages := make([]store.Entry, 0, maxEntries)
 	next := app.log.NextOffset()
 	for _, entry := range entries {
-		// Intent: Keep the peer relay feed limited to live document and awareness
-		// traffic so publish/import exchange stays an explicit URL-resolved path
-		// instead of silently piggybacking on the live sync channel. Source:
-		// DI-tavul; DI-gosaf
-		if entry.PCID != app.documentPCID.String() && entry.PCID != app.awarenessPCID.String() && entry.PCID != app.metadataPCID.String() {
+		if !app.isPeerDeliveryEntry(entry) {
 			continue
 		}
 		if len(messages) >= maxEntries {
@@ -961,11 +957,38 @@ func (app *App) PeerEntriesSince(offset uint64, limit int) ([]store.Entry, uint6
 	if next == app.log.NextOffset() {
 		lastOffset := offset
 		for _, entry := range entries {
-			if entry.PCID == app.documentPCID.String() || entry.PCID == app.awarenessPCID.String() || entry.PCID == app.metadataPCID.String() {
+			if app.isPeerDeliveryEntry(entry) {
 				lastOffset = entry.Offset
 			}
 		}
 		next = lastOffset + 1
+	}
+	return messages, next
+}
+
+func (app *App) isPeerDeliveryEntry(entry store.Entry) bool {
+	// Intent: Keep the peer relay feed limited to live document, awareness,
+	// and metadata traffic so publish/import exchange stays an explicit
+	// URL-resolved path instead of silently piggybacking on live sync.
+	// Source: DI-tavul; DI-gosaf; DI-hufif.
+	return entry.PCID == app.documentPCID.String() || entry.PCID == app.awarenessPCID.String() || entry.PCID == app.metadataPCID.String()
+}
+
+func (app *App) peerDeliveryPage(entries []store.Entry, offset uint64, limit int) ([]store.Entry, uint64) {
+	// Intent: Compute the queue page and cursor from one captured view. A later
+	// append must remain visible to the next scan. Source: DI-hufif.
+	maxEntries := clampFeedLimit(limit)
+	messages := make([]store.Entry, 0, maxEntries)
+	next := offset
+	for _, entry := range entries {
+		if !app.isPeerDeliveryEntry(entry) {
+			continue
+		}
+		if len(messages) >= maxEntries {
+			return messages, entry.Offset
+		}
+		messages = append(messages, entry)
+		next = entry.Offset + 1
 	}
 	return messages, next
 }

@@ -2,7 +2,9 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,13 +68,20 @@ func (ledger *dtlsDeliveryLedger) scanOffset() uint64 {
 func (ledger *dtlsDeliveryLedger) add(entries []store.Entry, nextOffset uint64) error {
 	ledger.mu.Lock()
 	defer ledger.mu.Unlock()
+	// Intent: Publish the new queue and its cursor only after the same durable
+	// replacement commits both. Preserve existing retry records on rescan and
+	// leave the previous cursor retryable after a failed write. Source: DI-hufif.
+	staged := dtlsDeliveryState{ScanOffset: nextOffset, Pending: maps.Clone(ledger.state.Pending)}
 	for _, entry := range entries {
-		if _, exists := ledger.state.Pending[entry.EnvelopeCID]; !exists {
-			ledger.state.Pending[entry.EnvelopeCID] = dtlsPendingRecord{Entry: entry}
+		if _, exists := staged.Pending[entry.EnvelopeCID]; !exists {
+			staged.Pending[entry.EnvelopeCID] = dtlsPendingRecord{Entry: entry}
 		}
 	}
-	ledger.state.ScanOffset = nextOffset
-	return ledger.saveLocked()
+	if err := ledger.saveStateLocked(staged); err != nil {
+		return err
+	}
+	ledger.state = staged
+	return nil
 }
 
 func (ledger *dtlsDeliveryLedger) pending() []dtlsPendingRecord {
@@ -121,7 +130,11 @@ func (ledger *dtlsDeliveryLedger) markFailed(envelopeCID string, deliveryErr err
 }
 
 func (ledger *dtlsDeliveryLedger) saveLocked() error {
-	bytes, err := json.Marshal(ledger.state)
+	return ledger.saveStateLocked(ledger.state)
+}
+
+func (ledger *dtlsDeliveryLedger) saveStateLocked(state dtlsDeliveryState) error {
+	bytes, err := json.Marshal(state)
 	if err != nil {
 		return fmt.Errorf("encode peer delivery ledger: %w", err)
 	}
@@ -129,11 +142,18 @@ func (ledger *dtlsDeliveryLedger) saveLocked() error {
 		return fmt.Errorf("create peer delivery ledger directory: %w", err)
 	}
 	temporaryPath := ledger.path + ".tmp"
-	if err := os.WriteFile(temporaryPath, bytes, 0o600); err != nil {
-		return fmt.Errorf("write peer delivery ledger: %w", err)
+	file, err := os.OpenFile(temporaryPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open peer delivery staging file: %w", err)
+	}
+	// Intent: Remove our staging file if a write or replacement fails. The
+	// committed ledger remains authoritative in either case. Source: DI-hufif.
+	_, writeErr := file.Write(bytes)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return fmt.Errorf("write peer delivery ledger: %w", errors.Join(err, os.Remove(temporaryPath)))
 	}
 	if err := os.Rename(temporaryPath, ledger.path); err != nil {
-		return fmt.Errorf("commit peer delivery ledger: %w", err)
+		return fmt.Errorf("commit peer delivery ledger: %w", errors.Join(err, os.Remove(temporaryPath)))
 	}
 	return nil
 }
