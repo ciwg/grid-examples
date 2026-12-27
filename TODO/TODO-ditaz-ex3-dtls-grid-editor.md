@@ -208,6 +208,30 @@
 - Constraints: Preserve fixed batch, offset order and eligibility, retry cadence and history, exact envelope bytes and CID, accepted-receipt semantics, wire format, and DI-bulur and DI-dirav deadlines and shutdown. Derive the scan cursor from the same log view as the staged entries and commit the queue and cursor together. Failed persistence must leave both committed disk state and memory unchanged. This is an admission improvement and does not establish browser-restart delivery within its existing deadline.
 - Affects: `service/dtls_peer.go`, `service/app.go`, `service/dtls_delivery_state.go`, `service/dtls_peer_test.go`, and new `service/dtls_delivery_state_test.go`. Verify within one private `/tmp/jj169b-dtls-admission.*` runtime root, record results in the coordination report, and leave changes uncommitted for review. DR-rubaj stays open.
 
+
+### DI-zogub
+
+- ID: DI-zogub
+- Date: 2026-12-27 02:29:47 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Bound teardown in the approved headless browser test harness under DR-rubaj and TODO ditaz.3. Use `closeHeadlessBrowser`, `headlessBrowserGracefulCloseTimeout` (two seconds), `headlessBrowserAllocatorWaitTimeout` (three seconds), and `TestCloseHeadlessBrowser` in `service/browser_startup_test.go`.
+- Intent: Surface an unanswered Browser.close operation without letting it consume the remaining acceptance-fixture budget or obscure the functional result.
+- Constraints: Supervise graceful close and the owned allocator wait separately inside the existing package deadline. Preserve browser actions and acceptance assertions, the 90-second browser-restart fixture budget, and browser-action errors alongside teardown errors. Forced cleanup cannot erase the graceful failure. Report process exit only after it is confirmed by the owned allocator. Preserve DI-hufif and production behavior; keep the prior delivery failure separate.
+- Affects: The single test file above and one private `/tmp/jj169b-browser-teardown.*` runtime root for pinned inputs, fictional node state, isolated Chrome profiles, caches, and logs. Run the deterministic helper tests and unchanged browser-restart fixture, verify cleanup, and record results separately in the coordination report before commit review.
+
+
+### DI-fozut
+
+- ID: DI-fozut
+- Date: 2026-12-27 02:39:39 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Refine DI-zogub in `service/browser_startup_test.go` under DR-rubaj and TODO ditaz.3. Use an independent supervisor timer in `closeHeadlessBrowser` and use the actual graceful-close result when the call completes. Add the successful-close/parent-cancellation subtest to `TestCloseHeadlessBrowser`.
+- Intent: Keep chromedp's normal parent cancellation after an acknowledged Browser.close from replacing its successful return with a misleading error.
+- Constraints: Preserve real close cancellation, graceful timeout, allocator-exit uncertainty, profile-cleanup failures, and existing action errors. Preserve the existing 2-second graceful window, 3-second owned allocator wait, and the browser-restart fixture's 90-second budget and assertions. No production or DTLS scheduling change.
+- Affects: The approved harness test file and one private `/tmp/jj169b-chrome-close-correction.*` verification directory. Run the helper tests, a real blank-page Chrome comparison, and the unchanged browser-restart fixture separately. Record the evidence in the coordination report and return the uncommitted diff for review.
+
 ## Work items
 
 - [x] ditaz.1 Copy Ex3 into the approved experimental directory.

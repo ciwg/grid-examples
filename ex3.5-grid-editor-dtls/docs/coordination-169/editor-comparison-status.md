@@ -826,3 +826,72 @@ The first admission-regression run reached durable admission and verified the fi
 `GOFLAGS=-modcacherw errcheck ./...` and `git diff --check` exited 0 on the final changes. The tested Go files match the working copy. The private `/tmp/jj169b-dtls-admission.Dpr0Ir49` directory was removed and verified absent after all processes exited. The browser-restart fixture, full Go suite, and Pion comparison did not run. Earlier durable admission is verified. Delivery before the browser fixture's deadline remains open under DR-rubaj.
 
 Next: Review the scoped DI-hufif diff before committing.
+
+### Original browser-restart fixture at `e9f6601`
+
+After verifying that `origin/jj/collab-editor-scriptable-lifecycle` matched `e9f66011e03156717e7d9b0f16f61148ac9fbace`, ran the original fixture once from a clean archive of that commit. Its test body was byte-for-byte identical to the one at `4796aa05`. No observer code, product edits, or assertion changes were added.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart$' -count=1 -v -timeout=90s
+```
+
+The fixture hit the 90-second package timeout (90.012s, exit 1). The stack showed the fixture blocked in `chromedp.Cancel` while closing A's second browser session (`service/browser_startup_test.go:1112`, called at `:1030`). It had passed the first receiver feed and rendering checks and stopped B for the restart. It never reached the second sender snapshot assertion or the receiver rebind and post-restart acceptance checks. A read-only sample before timeout still showed the first edit in both saved snapshots at cursor 4.
+
+The log contained one sender receipt EOF, one receiver frame EOF, and 16 handshake deadline errors. The run did not correlate those events with a CID or establish delivery of the second edit. The DI-hufif admission regression's initial failed run and final passing run remain separate. The full suite and Pion comparison did not run. Verified removal of the isolated runtime. DR-rubaj remains open.
+
+### DI-zogub bounded Chrome teardown verification
+
+Verified the harness-only diff in a clean archive of `e9f66011e03156717e7d9b0f16f61148ac9fbace` with only `service/browser_startup_test.go` overlaid. The fixture body and acceptance assertions were byte-for-byte unchanged. The helper bounds graceful Chrome close to two seconds and the owned allocator join to three seconds, shortening them as needed within the existing package deadline. Browser-action and teardown errors are reported together. A failed graceful close remains visible after a successful allocator join.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestCloseHeadlessBrowser$' -count=1 -v -timeout=90s
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart$' -count=1 -v -timeout=90s
+GOFLAGS=-modcacherw errcheck ./...
+```
+
+- **Deterministic helper checks passed.** Exit 0, fixture 3.90s (package 3.920s). Normal close passed. The unanswered close surfaced a deadline error even after the owned allocator joined. The fallback-expiry case preserved the original close error and reported Chrome's exit as unconfirmed after its three-second wait.
+- **Original browser-restart fixture failed separately.** Exit 1 in 4.64s (package 4.655s), within the unchanged 90-second package budget. At `service/browser_startup_test.go:1002`, the first A browser session reported `close Chrome direct-DTLS browser session: graceful Chrome close: context canceled (owned allocator joined)`. It did not reach the first sender snapshot assertion, B's startup, or any post-restart check. This run surfaced a teardown failure and confirmed allocator cleanup. It did not reproduce the earlier second-session hang or exercise the earlier post-restart delivery failure.
+
+`errcheck ./...` and `git diff --check` exited 0. No product or dependency change was made. There were no remaining fixture processes, and removal of `/tmp/jj169b-browser-teardown.RPnPLbDw` was verified. The full suite and Pion comparison did not run. DR-rubaj remains open.
+
+Next: Review the uncommitted harness diff and the separately recorded first-session teardown failure.
+
+### Real Chrome close comparison without editor activity
+
+Ran four fresh `about:blank` sessions in a test-only archive of `e9f66011e03156717e7d9b0f16f61148ac9fbace` with the uncommitted DI-zogub helper and pinned chromedp v0.13.0. The private diagnostic compared the previous call sequence with the bounded helper, both with normal close and with deliberate cancellation of the action context before close. It did not start an editor, DTLS node, or browser acceptance fixture.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestChromeCloseComparisonDiagnostic$' -count=1 -v -timeout=60s
+```
+
+| Case | Close trace | Owned Chrome process |
+| --- | --- | --- |
+| Previous cleanup, normal close | `Browser.close` command 18 received its matching successful response. After the socket closed, `chromedp.Cancel` returned `nil`. The previous helper reported success. | Allocator joined. |
+| Bounded helper, normal close | Command 18 also received a successful response. `chromedp.Cancel` returned `nil`, with the parent browser context already canceled. The helper nevertheless reported `graceful Chrome close: context canceled (owned allocator joined)`. | Allocator joined. |
+| Previous cleanup, action context canceled before close | DevTools disconnected and the browser context was canceled before `chromedp.Cancel` began. No close command was observed. `chromedp.Cancel` returned `context canceled`. | Allocator joined. |
+| Bounded helper, action context canceled before close | Same pre-close cancellation and no observed close command. `chromedp.Cancel` returned `context canceled`, and the helper preserved it. | Allocator joined. |
+
+The normal bounded case confirms a race in the helper. On success, pinned `chromedp.Cancel` calls its browser context canceler before returning. The graceful-close child's `Done` becomes ready while the helper is waiting for the buffered result. Selecting that child cancellation can report a false failure even when the command succeeded and chromedp returned `nil`. The earlier editor fixture did not trace the command or return value, so this comparison does not assign it the same cause. The controlled cases demonstrate a distinct path where cancellation is already real before the close call. Both controlled cases also logged `TempDir RemoveAll` errors because Chrome profile directories were not yet empty, giving the diagnostic exit 1 (3.544s), despite confirmation that the owned Chrome process was reaped in each case. Allocator completion does not prove that every descendant finished its profile writes.
+
+Smallest proposed correction: keep the existing deadline-bearing close context, but supervise the call with an independent timer and use the `chromedp.Cancel` return value when it completes. Normal parent-context cancellation after an acknowledged close must not override a successful return. Retain any actual close error or supervisor timeout and keep the bounded owned allocator wait. Add a deterministic case where graceful close cancels its parent and then returns `nil`, while retaining the pre-canceled and unanswered failure coverage. This correction has not been implemented and would not change the earlier DTLS delivery result under DR-rubaj.
+
+The private comparison directory was removed and verified absent after the owned processes exited. The browser-restart fixture was not rerun.
+
+### DI-fozut graceful-close supervisor correction
+
+Verified the corrected harness on a clean `e9f66011e03156717e7d9b0f16f61148ac9fbace` archive with the working test file overlaid and the blank-page observer confined to the archive. The fixture body remained byte-for-byte identical. The supervisor now waits for the actual `chromedp.Cancel` return or its independent graceful timer. Parent cancellation alone no longer supplies a result. The 2-second graceful limit, 3-second allocator wait, package deadline, and all acceptance assertions stay in force.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestCloseHeadlessBrowser$' -count=1 -v -timeout=90s
+go test -mod=readonly -modcacherw ./service -run '^TestChromeCloseComparisonDiagnostic$' -count=1 -v -timeout=90s
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart$' -count=1 -v -timeout=90s
+GOFLAGS=-modcacherw errcheck ./...
+```
+
+- **Helper tests passed** (4.01s, package 4.011s, exit 0). A successful close canceled its parent and then returned `nil`, and the supervisor retained success. Genuine timeout and unconfirmed allocator-exit behavior remained visible in the other cases.
+- **Real Chrome comparison passed** (3.23s, package 3.236s, exit 0). Normal previous and corrected cleanup both received a successful close response, returned `nil`, and joined the owned allocator. The two controlled pre-close cancellations both produced a genuine `context canceled`; both allocators joined. No profile-cleanup error occurred in this comparison. The earlier comparison's profile-cleanup failures remain recorded separately.
+- **Original browser-restart fixture passed individually** (13.11s, package 13.117s, exit 0). Both sender snapshot assertions, receiver rebind, two accepted records after restart, and final browser rendering passed. The log included one sender handshake deadline and one receiver handshake cancellation. This is a separate acceptance result from the previous post-restart delivery failure and from the 90-second Chrome teardown timeout at `e9f6601`.
+
+`errcheck ./...` and `git diff --check` exited 0. The tested source matched the working diff. The approved `/tmp/jj169b-chrome-close-correction.uTzc10Cl` directory was removed and verified absent after the owned processes exited. No product code or dependencies changed. The full Go suite and Pion comparison did not run. DR-rubaj remains open pending broader qualification.
+
+Next: Review the combined uncommitted DI-zogub and DI-fozut harness diff before committing.

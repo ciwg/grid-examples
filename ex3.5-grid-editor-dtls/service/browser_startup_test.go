@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1061,6 +1063,11 @@ type browserSnapshot struct {
 	PeerBadgesHTML string
 }
 
+const (
+	headlessBrowserGracefulCloseTimeout = 2 * time.Second
+	headlessBrowserAllocatorWaitTimeout = 3 * time.Second
+)
+
 func runHeadlessBrowserSnapshot(t *testing.T, chromePath, serverURL, documentID string, observations ...chromedp.Action) browserSnapshot {
 	t.Helper()
 	// Intent: Drive Chrome through DevTools rather than virtual time, because a
@@ -1073,7 +1080,7 @@ func runHeadlessBrowserSnapshot(t *testing.T, chromePath, serverURL, documentID 
 		chromedp.Flag("no-sandbox", true),
 		chromedp.Flag("disable-gpu", true),
 	)...)
-	browserContext, cancelBrowser := chromedp.NewContext(allocatorContext)
+	browserContext, _ := chromedp.NewContext(allocatorContext)
 	testContext, cancelTest := context.WithTimeout(browserContext, 20*time.Second)
 
 	var snapshot browserSnapshot
@@ -1107,19 +1114,171 @@ func runHeadlessBrowserSnapshot(t *testing.T, chromePath, serverURL, documentID 
 			};
 		})()`, &snapshot),
 	)
-	// Cancel waits for Chrome to exit before testing.T removes its isolated
-	// profile directory. A bare context cancellation is asynchronous here.
-	closeErr := chromedp.Cancel(browserContext)
-	cancelTest()
-	cancelBrowser()
-	cancelAllocator()
+	deadline, _ := t.Deadline()
+	closeErr := closeHeadlessBrowser(browserContext, deadline, chromedp.Cancel, cancelTest, cancelAllocator)
 	if runErr != nil {
-		t.Fatalf("chrome direct-DTLS browser session: %v", runErr)
+		runErr = fmt.Errorf("chrome direct-DTLS browser session: %w", runErr)
 	}
 	if closeErr != nil {
-		t.Fatalf("close Chrome direct-DTLS browser session: %v", closeErr)
+		closeErr = fmt.Errorf("close Chrome direct-DTLS browser session: %w", closeErr)
+	}
+	if err := errors.Join(runErr, closeErr); err != nil {
+		t.Fatal(err)
 	}
 	return snapshot
+}
+
+func closeHeadlessBrowser(browserContext context.Context, fixtureDeadline time.Time, gracefulClose func(context.Context) error, cancelTest, cancelAllocator context.CancelFunc) error {
+	// Intent: Wait for the owned Chrome process before testing.T removes its
+	// profile. Bound the DevTools close and allocator join separately, with
+	// time to report failure before the package timeout. Source: DI-zogub.
+	now := time.Now()
+	cleanupDeadline := now.Add(headlessBrowserGracefulCloseTimeout + headlessBrowserAllocatorWaitTimeout)
+	if !fixtureDeadline.IsZero() && fixtureDeadline.Add(-100*time.Millisecond).Before(cleanupDeadline) {
+		cleanupDeadline = fixtureDeadline.Add(-100 * time.Millisecond)
+	}
+	gracefulDeadline := cleanupDeadline.Add(-headlessBrowserAllocatorWaitTimeout)
+	var gracefulErr error
+	if now.Before(gracefulDeadline) {
+		closeContext, cancelClose := context.WithDeadline(browserContext, gracefulDeadline)
+		closed := make(chan error, 1)
+		go func() { closed <- gracefulClose(closeContext) }()
+		// Intent: chromedp can cancel the parent as part of a successful
+		// Browser.close. Wait for its return independently so that cancellation
+		// cannot replace a successful result. Source: DI-fozut.
+		supervisor := time.NewTimer(time.Until(gracefulDeadline))
+		select {
+		case gracefulErr = <-closed:
+		case <-supervisor.C:
+			select {
+			case gracefulErr = <-closed:
+			default:
+				gracefulErr = context.DeadlineExceeded
+			}
+		}
+		supervisor.Stop()
+		cancelClose()
+	} else {
+		gracefulErr = fmt.Errorf("graceful close skipped to leave time for allocator cleanup: %w", context.DeadlineExceeded)
+	}
+	if gracefulErr != nil {
+		gracefulErr = fmt.Errorf("graceful Chrome close: %w", gracefulErr)
+	}
+
+	// Intent: Always cancel only this fixture's process contexts. The allocator
+	// joins the owned Chrome process, including when Browser.close never replies.
+	// A successful join does not erase a graceful-close failure. Source: DI-zogub.
+	cancelTest()
+	allocatorDone := make(chan struct{})
+	go func() {
+		cancelAllocator()
+		close(allocatorDone)
+	}()
+	allocatorDeadline := time.Now().Add(headlessBrowserAllocatorWaitTimeout)
+	if cleanupDeadline.Before(allocatorDeadline) {
+		allocatorDeadline = cleanupDeadline
+	}
+	wait := time.NewTimer(time.Until(allocatorDeadline))
+	defer wait.Stop()
+	select {
+	case <-allocatorDone:
+		if gracefulErr != nil {
+			return fmt.Errorf("%w (owned allocator joined)", gracefulErr)
+		}
+		return gracefulErr
+	case <-wait.C:
+		return errors.Join(gracefulErr, fmt.Errorf("owned allocator wait expired; Chrome exit unconfirmed: %w", context.DeadlineExceeded))
+	}
+}
+
+func TestCloseHeadlessBrowser(t *testing.T) {
+	t.Run("graceful", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		joined := make(chan struct{})
+		err := closeHeadlessBrowser(context.Background(), time.Time{}, func(closeContext context.Context) error {
+			if _, ok := closeContext.Deadline(); !ok {
+				return errors.New("graceful close has no deadline")
+			}
+			return nil
+		}, cancel, func() { close(joined) })
+		if err != nil || ctx.Err() == nil {
+			t.Fatalf("graceful cleanup: error=%v action context=%v", err, ctx.Err())
+		}
+		select {
+		case <-joined:
+		default:
+			t.Fatal("graceful cleanup returned before allocator joined")
+		}
+	})
+	t.Run("successful_close_cancels_parent", func(t *testing.T) {
+		browserContext, cancelBrowser := context.WithCancel(context.Background())
+		defer cancelBrowser()
+		joined := make(chan struct{})
+		err := closeHeadlessBrowser(browserContext, time.Time{}, func(closeContext context.Context) error {
+			// Intent: Reproduce the cancellation that chromedp performs before
+			// returning success. The allocator must not start early. Source: DI-fozut.
+			cancelBrowser()
+			<-closeContext.Done()
+			select {
+			case <-joined:
+				return errors.New("allocator joined before graceful close returned")
+			case <-time.After(100 * time.Millisecond):
+				return nil
+			}
+		}, func() {}, func() { close(joined) })
+		if err != nil || !errors.Is(browserContext.Err(), context.Canceled) {
+			t.Fatalf("successful close misclassified as failure: close=%v parent=%v", err, browserContext.Err())
+		}
+	})
+	t.Run("unanswered_close_then_allocator_join", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		joined := make(chan struct{})
+		err := closeHeadlessBrowser(context.Background(), time.Now().Add(headlessBrowserAllocatorWaitTimeout+time.Second), func(context.Context) error {
+			close(started)
+			<-release
+			return nil
+		}, func() {}, func() {
+			close(release)
+			close(joined)
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "owned allocator joined") {
+			t.Fatalf("want visible graceful timeout with completed allocator cleanup, got %v", err)
+		}
+		select {
+		case <-started:
+		default:
+			t.Fatal("fixture did not exercise the unanswered graceful close")
+		}
+		select {
+		case <-joined:
+		default:
+			t.Fatal("allocator cleanup was not confirmed")
+		}
+	})
+	t.Run("fallback_wait_expires", func(t *testing.T) {
+		closeFailure := errors.New("fictional Browser.close error")
+		release := make(chan struct{})
+		joined := make(chan struct{})
+		defer func() {
+			close(release)
+			select {
+			case <-joined:
+			case <-time.After(time.Second):
+				t.Error("test allocator did not finish after release")
+			}
+		}()
+		err := closeHeadlessBrowser(context.Background(), time.Time{}, func(context.Context) error {
+			return closeFailure
+		}, func() {}, func() {
+			<-release
+			close(joined)
+		})
+		if !errors.Is(err, closeFailure) || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "exit unconfirmed") {
+			t.Fatalf("want both close error and unconfirmed allocator timeout, got %v", err)
+		}
+	})
 }
 
 func assertBrowserSnapshot(t *testing.T, snapshot browserSnapshot, wantText, wantName, wantColor string) {
