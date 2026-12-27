@@ -1,6 +1,7 @@
 import { createEditor } from "./editor.js";
 import { RelayAwarenessClient } from "./relay-awareness.js";
 import { AutomergeRelayClient } from "./automerge-relay.js";
+import { resolveEditorStatus } from "./editor-status.js";
 import { bearerHeaders, bootstrapRemoteSession, consumeBrowserHandoff } from "./live-transport.js";
 import { PreferencesStore, defaultShortcuts, formatShortcut } from "./preferences.js";
 import { DocumentRegistry, generateDemoText, templateCatalog } from "./documents.js";
@@ -150,6 +151,10 @@ const state = {
   metadata: normalizeMetadataRecord("demo", {}),
   traceEntries: [],
   tracePollTimer: null,
+  relayStatus: { phase: "connecting" },
+  syncTransportError: "",
+  awarenessTransport: new Map(),
+  renderedEditorStatus: null,
   peerDelivery: [],
 };
 
@@ -248,10 +253,11 @@ function expireEmbeddedSession() {
   const text = pendingChanges ? state.relay.getText() : "";
   window.clearInterval(state.tracePollTimer);
   state.relay?.disconnect();
-  state.awareness?.disconnect();
+  const awareness = state.awareness;
+  state.awareness = null;
+  awareness?.disconnect();
   state.editor?.destroy();
   state.relay = null;
-  state.awareness = null;
   state.editor = null;
   state.remoteSession = null;
   if (pendingChanges) {
@@ -287,7 +293,9 @@ async function bootDocument(documentID) {
   renderReview();
 
   state.relay?.disconnect();
-  state.awareness?.disconnect();
+  const previousAwareness = state.awareness;
+  state.awareness = null;
+  previousAwareness?.disconnect();
   state.editor?.destroy();
   if (state.tracePollTimer !== null) {
     window.clearInterval(state.tracePollTimer);
@@ -353,6 +361,11 @@ async function bootDocument(documentID) {
   state.awareness = awareness;
   state.relay = relay;
   state.editor = editor;
+  state.relayStatus = { phase: "connecting" };
+  state.syncTransportError = "";
+  state.awarenessTransport = new Map();
+  state.renderedEditorStatus = null;
+  state.peerDelivery = [];
   applyPreferences(state.prefs);
   renderTransportSummary();
   const relayState = await loadRelayState(basePath);
@@ -368,18 +381,58 @@ async function bootDocument(documentID) {
     relay.requestSnapshotRefresh();
   });
   relay.on("status", (status) => {
-    renderStatus(status);
+    if (state.relay !== relay) {
+      return;
+    }
+    state.relayStatus = status;
+    // Intent: Only a live relay recovery can clear its transport error. A
+    // replica observation or state refresh just re-renders the current inputs.
+    // Source: DI-donoh.
+    if (status.phase === "error") {
+      state.syncTransportError = status.message || "sync error";
+    } else if (status.phase === "ready" && status.connected === true && status.pendingChanges === 0) {
+      state.syncTransportError = "";
+    }
+    if (status.phase === "disconnected") {
+      showToast("relay disconnected; retrying");
+    }
+    refreshEditorStatus(true);
     renderTransportSummary();
   });
   relay.on("error", (error) => {
-    setStatus("error", error.message);
-    showToast(error.message);
+    if (state.relay === relay) {
+      showToast(error.message);
+    }
   });
-  awareness.on("error", (error) => {
-    setStatus("error", error.message);
-    showToast(error.message);
+  // Intent: Keep send and receive recovery independent. A previous client or
+  // an operation that started before a newer observation cannot clear it.
+  // Source: DI-jofol.
+  const updateAwarenessTransport = ({ direction, operation }, error) => {
+    if (state.awareness !== awareness) {
+      return;
+    }
+    const previous = state.awarenessTransport.get(direction);
+    if (previous && operation <= previous.operation) {
+      return;
+    }
+    state.awarenessTransport.set(direction, { operation, error });
+    if (error || previous?.error) {
+      refreshEditorStatus();
+    }
+    if (error) {
+      showToast(error);
+    }
+  };
+  awareness.on("error", (error, details) => {
+    updateAwarenessTransport(details, error.message || "awareness unavailable");
+  });
+  awareness.on("transport-recovered", (details) => {
+    updateAwarenessTransport(details, "");
   });
   awareness.on("change", () => {
+    if (state.awareness !== awareness) {
+      return;
+    }
     const states = awareness.getStates();
     renderPeers(states);
     updateReplicaEvidence();
@@ -480,7 +533,7 @@ async function loadRelayState(basePath) {
 function applyRelayState(payload) {
   revisionEl.textContent = `messages: ${payload.message_count || 0}`;
   state.peerDelivery = Array.isArray(payload.peer_delivery) ? payload.peer_delivery : [];
-  renderPeerDeliveryHealth();
+  refreshEditorStatus();
 }
 
 // Intent: Show both the local Automerge replica and the latest signed
@@ -490,15 +543,7 @@ function updateReplicaEvidence() {
   const localReplicaCID = state.relay?.getReplicaCID() || "";
   contentCIDEl.textContent = `local replica: ${localReplicaCID || "-"}`;
   state.awareness?.setReplicaCID(localReplicaCID);
-  const diverged = renderReplicaConvergence(localReplicaCID);
-  if (!diverged && statusEl.textContent === "not converged") {
-    // Intent: Clear the temporary red convergence warning only after the peer
-    // has reported the same applied replica; leaving it behind would falsely
-    // tell users that a recovered direct-DTLS document still diverges. Source: DI-pirov.
-    setStatus("ready", "ready");
-    autosaveEl.textContent = "auto-save synced";
-  }
-  return diverged;
+  refreshEditorStatus();
 }
 
 function renderReplicaConvergence(localReplicaCID = state.relay?.getReplicaCID() || "") {
@@ -647,55 +692,27 @@ function emitPeerNotifications(peers) {
   state.visiblePeers = next;
 }
 
-function renderStatus(status) {
-  if (renderPeerDeliveryHealth()) {
+function refreshEditorStatus(force = false) {
+  // Intent: Render both indicators from the same observation. Matching
+  // replicas clear the convergence warning while the current relay and
+  // delivery conditions still determine whether the editor is ready.
+  // Source: DI-pirov; DI-donoh.
+  const replicasDiverged = renderReplicaConvergence();
+  const status = resolveEditorStatus({
+    relayStatus: state.relayStatus,
+    transportError: state.syncTransportError ||
+      state.awarenessTransport.get("receive")?.error || state.awarenessTransport.get("send")?.error,
+    pendingChanges: state.relay?.pendingChanges || 0,
+    peerDelivery: state.peerDelivery,
+    replicasDiverged,
+  });
+  const previous = state.renderedEditorStatus;
+  if (!force && previous?.phase === status.phase && previous.text === status.text && previous.autosave === status.autosave) {
     return;
   }
-  if (status.phase === "disconnected") {
-    showToast("relay disconnected; retrying");
-  }
-  if (status.phase === "ready" && status.connected) {
-    setStatus("ready", "ready");
-    autosaveEl.textContent = "auto-save synced";
-    return;
-  }
-  if (status.phase === "syncing" || status.phase === "unsynced") {
-    setStatus(status.phase, status.phase === "unsynced" ? "unsynced local changes" : "syncing…");
-    autosaveEl.textContent = status.phase === "unsynced" ? "auto-save pending" : "auto-save syncing";
-    return;
-  }
-  if (status.phase === "connecting") {
-    setStatus("connecting", "connecting…");
-    autosaveEl.textContent = "auto-save connecting";
-    return;
-  }
-  if (status.phase === "disconnected") {
-    setStatus("disconnected", status.message || "relay disconnected");
-    autosaveEl.textContent = "auto-save paused";
-    return;
-  }
-  if (status.phase === "error") {
-    setStatus("error", status.message || "sync error");
-    autosaveEl.textContent = "auto-save error";
-  }
-}
-
-function renderPeerDeliveryHealth() {
-  if (renderReplicaConvergence()) {
-    setStatus("error", "not converged");
-    autosaveEl.textContent = "peer replica differs";
-    return true;
-  }
-  const blocked = state.peerDelivery.filter((peer) => Number(peer.failed || 0) > 0);
-  if (blocked.length === 0) {
-    return false;
-  }
-  const pending = blocked.reduce((total, peer) => total + Number(peer.pending || 0), 0);
-  // Intent: Never present a direct-DTLS session as ready while its durable
-  // peer queue still has failed envelopes awaiting retry. Source: DI-pirov.
-  setStatus("error", `direct DTLS retry: ${pending} pending`);
-  autosaveEl.textContent = "peer delivery pending";
-  return true;
+  state.renderedEditorStatus = status;
+  setStatus(status.phase, status.text);
+  autosaveEl.textContent = status.autosave;
 }
 
 function setStatus(phase, text) {

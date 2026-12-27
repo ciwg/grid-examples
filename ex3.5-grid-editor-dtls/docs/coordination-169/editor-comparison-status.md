@@ -1104,3 +1104,205 @@ There were no failing boundaries in this invocation. The original failed `make c
 Verified that no fixture process remained associated with `/home/jj/lab/.jj169b-make-check-71b4c8c.W5inEwhz`, removed it after recording the results, and verified its absence (exit 0). No production source, test source, dependency, or tracked bundle changed during the check.
 
 Next: Keep the passing full check with DI-parul as current local evidence and retain the unresolved incomplete-frame and two-host items under DR-rubaj.
+
+### Opt-in DI-mafan browser proofs at 721b573
+
+Ran the two existing proofs individually in a clean archive of `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc`. This documentation-only revision has the same tested source and dependency pins as `71b4c8c`. The runtime used Go 1.24.13, Node 22.22.1, Chrome 158.0.8127.36, the installed offline Go proxy, and pinned copies matching 27 browser and four sidecar lockfile versions. The tests used fictional content, isolated Chrome profiles, and unchanged assertions.
+
+The first invocation of each test exited 1 before starting Chrome. The archive had only the browser dependencies, and the sidecar document initializer could not import `@automerge/automerge`. Added the pinned sidecar dependencies to the same archive, verified the initializer with fictional input, then ran both unchanged commands:
+
+```sh
+GRID_EDITOR_RECONNECT_PROOF=1 go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed$' -count=1 -v -timeout=90s
+GRID_EDITOR_RECONNECT_PROOF=1 go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowsersRecoverFromOlderSnapshotAfterRelayRestart$' -count=1 -v -timeout=90s
+```
+
+| Proof | Result after setup correction |
+| --- | --- |
+| `TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed` | Passed, exit 0 (13.20s, package 13.247s). Both browsers exactly matched independent replay of seven accepted records. The two offline submissions were each accepted once. |
+| `TestHeadlessBrowsersRecoverFromOlderSnapshotAfterRelayRestart` | Passed, exit 0 (12.18s, package 12.204s). Both browsers and replay of seven accepted records agreed before restart. The reopened relay preserved the older snapshot and its accepted suffix. Both reopened browsers, including a fresh profile, started at cursor 15 and recovered four suffix records. |
+
+Confirmed no diagnostic process remained associated with `/home/jj/lab/.jj169b-mafan-721b573.9kZszZyx`. The prior Pion comparison archives under `/tmp/jj169b-dtls-version-compare.wqnV5eEh` remain as previously directed. That comparison is still not run. The incomplete-frame issue remains open.
+
+The physical two-host aggregate still needs current-revision evidence for headed browser-to-browser convergence, Neovim-to-headed-browser convergence, and exact-once loss/restart recovery over direct DTLS on the two hosts. The historical Tailscale proof and the prior full-check result are unchanged. No full suite or two-host tests ran here. DR-rubaj remains open.
+
+Removed the private DI-mafan runtime after preserving both results and verified its absence (exit 0). No source, test, dependency, or tracked bundle changed.
+
+Next: Qualify the current revision with the three documented physical-host proofs on a reachable second Tailscale host.
+
+### Physical-host preflight at 721b573
+
+Checked 2026-12-27 03:46:23 UTC.
+
+| Host | Preflight |
+| --- | --- |
+| Framework (`framework16`) | Checkout and upstream matched `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc`. The local source and tests matched the candidate, with only the DI-mafan result report uncommitted. Go 1.24.13, Node 22.22.1, Neovim 0.9.5, Chrome 158.0.8127.36, the built sidecar, and the local runner tools were present. The X11 session on `:1` responded to `xdpyinfo`. Tailscale had an IPv4 address. |
+| cdint | The existing alias resolved to its Tailscale address. Tailscale reported the peer offline and both bounded Tailscale probes timed out. Batch SSH to port 22 timed out before a remote command ran (exit 255). The remote checkout, tools, and headed Wayland session could not be verified. |
+
+| Physical-host proof | Result |
+| --- | --- |
+| `make dtls-two-host-browser-proof` | Not run. cdint preflight did not pass. |
+| `make dtls-two-host-neovim-browser-proof` | Not run. cdint preflight did not pass. |
+| `make dtls-two-host-recovery-proof` | Not run. cdint preflight did not pass. |
+
+No proof processes, relay state, browser profiles, or artifacts were created. DNS, certificates, and shared infrastructure were unchanged. The historical two-host evidence, the local DI-mafan results, and the passing local `make check` remain separate. The incomplete-frame issue and DR-rubaj remain open.
+
+Next: Bring cdint online on the established Tailscale network with SSH reachable and its desktop session signed in. Recheck the remote revision, tools, and headed browser access before running the three proofs.
+
+### Physical-host proofs at 721b573 after cdint reconnected
+
+On 2026-12-27, cdint came back online on the established tailnet and accepted batch SSH. The Tailscale preflight received a response via DERP. The SSH account connected to the existing Wayland compositor, and the desktop D-Bus session responded. cdint had Chrome 146.0.7680.177. Framework's X11 display responded and used Chrome 158.0.8127.36, Go 1.24.13, and Neovim 0.9.5. The configured fixture ports were free. cdint's checkout was `34f6af418fc63869fc7cbd45a10b903a17c0eb9d`. The existing runners built the relay and browser bridge from a clean Framework archive of `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc` and copied the same binaries to cdint for each proof. The remote checkout was not used to build or run them and was left untouched. The archived browser and sidecar dependencies matched their lockfiles. The runners and assertions were unchanged.
+
+| Command and UTC interval | Result |
+| --- | --- |
+| `DTLS_REMOTE_SSH=cdint make dtls-two-host-browser-proof`, 04:00:33–04:02:23 | Passed, exit 0. The headed sessions matched rendered text and Automerge replica hashes in each direction. The required presence and convergence assertions passed. |
+| `DTLS_REMOTE_SSH=cdint make dtls-two-host-neovim-browser-proof`, 04:02:23–04:03:19 | Passed, exit 0. The actual Neovim plugin and headed cdint browser converged in both directions, with the required presence and persisted replica checks. |
+| `DTLS_REMOTE_SSH=cdint make dtls-two-host-recovery-proof`, 04:03:19–04:04:39 | Failed, Make exit 2 (runner exit 1). It reached the late assertion requiring the first restarted cdint browser to visibly show a stale peer replica as `not converged`. The capture instead showed `converged with 1 peer` with both status classes set to `status-ready`. |
+
+The recovery proxy logged 21 dropped and 21 duplicated datagrams. Replaying the exact signed envelope returned an acceptance receipt, and cdint's accepted feed count stayed at one at that checkpoint. During receiver downtime Framework saved a delivery ledger with 11 pending entries and one failed retry. After restart both nodes had exactly two durable document messages, and their persisted text and replica bytes matched. Both fresh cdint captures rendered the restarted text. The refresh capture also shows green convergence, but the runner stopped at the previous stale-status assertion before evaluating its final refresh-status assertion. This records the exact capture boundary. It does not establish whether a stale peer observation ever preceded the green capture in this run.
+
+The three evidence directories and command logs are retained at `/tmp/jj169b-two-host-721b573.lI0H7ROH`. Before-and-after inventories matched for the temporary runtime directories and remote browser profiles. Removed the private source archive, build caches, and transient local browser directory after verification. No DNS, shared certificates, shared infrastructure, or code changed. The incomplete-frame issue and DR-rubaj remain open. No full local suite was rerun.
+
+Next: Review how the recovery fixture establishes and captures a stale peer observation before evaluating its red-to-green status assertions. Preserve the passing delivery and exactly-once checks.
+
+### DI-hubis controlled stale-to-matching awareness recovery candidate
+
+Locked DI-hubis before editing the recovery runner and proof bridge. The candidate uses the earlier and current replica IDs observed in Framework’s editor. Once the Framework browser has exited, the fixture republishes its observations via the normal signed awareness endpoint under the same Framework participant. The runner checks the exact signed message on cdint before and after each capture. The bridge's opt-in replica pair gate uses the existing transport conditions and allows capture independently of the color being asserted. The default bridge callers still require ready status. The existing full persisted-text and replica equality checks, counts, loss injection, deadlines, and red and green assertions are preserved.
+
+| Check | Result |
+| --- | --- |
+| `go test ./cmd/grid-dtls-bridge -count=1` | Passed, exit 0 (package 0.011s). It covered paired flags, default readiness, and exact replica-pair checks independent of color. |
+| `bash -n scripts/test-two-host-dtls-recovery.sh` and `errcheck ./...` | Passed, exit 0. Bash syntax also passed after the correction below. |
+| `DTLS_REMOTE_SSH=cdint make dtls-two-host-recovery-proof` | The one invocation used archived revision `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc` plus the initial DI-hubis diff. It ran 04:12:54–04:13:48 UTC and failed with Make exit 2 (runner exit 1). The exact-envelope replay returned `accepted` and the durable retry gate passed with 11 pending and one failed entry. It stopped at the first controlled awareness publication: an unintended literal `+` made the jq filter invalid, and Framework rejected the empty payload with HTTP 400. The expected stale pair was never established. Neither color assertion nor the later persisted-replica and final-count assertions were reached. This was a fixture setup failure. |
+| Corrected runner, local awareness helper check | Passed. After fixing the continuations, exercised the actual shell helpers with fictional responses. Both stale and matching publication payloads and matching signed-message and capture checks succeeded. The guard rejected a wrong displayed pair and a superseded signed observation. The corrected runner establishes the observation before launching each capture. It has not run on both hosts. |
+
+The earlier physical recovery proof remains failed at its stale-status assertion. Its passing delivery, persistence, and exactly-once evidence remains recorded above. The attempted candidate also does not establish network recovery plus controlled stale-to-matching awareness/UI verification. The incomplete-frame issue and DR-rubaj remain open. No other physical or full local suites ran.
+
+The attempt log, actual runner used, partial recovery evidence, and local helper check are retained in `/tmp/jj169b-controlled-recovery.b3EbHqZo`. The relay runtime directories were gone on both hosts after the attempt. The already-started cdint bridge removed its isolated browser profile after its existing deadline. Final local and remote runtime inventories matched their initial inventories. The source archive, build caches, and transient local browser directory were removed.
+
+Next: Review the uncommitted DI-hubis diff and approve one physical-host run of the corrected runner before claiming controlled awareness/UI verification passed.
+
+### DI-hubis corrected physical-host run
+
+Ran the corrected, uncommitted DI-hubis runner and bridge over the existing Framework and cdint hosts from a clean archive of `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc` plus the approved fixture files. The runner and bridge sources in the archive matched the working diff. The prior jq setup failure remains recorded separately with its own evidence. This invocation ran from 04:17:30 to 04:19:15 UTC on 2026-12-27 with the existing deadlines.
+
+```sh
+DTLS_REMOTE_SSH=cdint make dtls-two-host-recovery-proof
+```
+
+Overall result **failed**, Make exit 2 (runner exit 1). The controlled setup succeeded for both phases, and the runner stopped at the stale-stage UI assertion.
+
+| Check | Observed result |
+| --- | --- |
+| Network delivery, persistence, and deduplication | Passed. The runner observed injected loss and duplicate datagrams (21 each), an acceptance receipt for exact envelope replay with the receiver count still one, and a pre-restart ledger with 10 pending and one failed entry. After restart each relay had exactly two accepted document records. Persisted text and full replica bytes matched, and both cdint captures rendered the expected recovered text. |
+| Controlled stale observation | Established. Framework republished its actual captured older replica ID `hW9Kg4Y2KV0AkQIC`. cdint had that exact signed observation before and after capture. The browser displayed local `hW9Kg/BkwxYArAMD` and peer `hW9Kg4Y2KV0AkQIC`. Its convergence pill was red and read `not converged`, while its main status still read `ready` with `status-ready`. The combined stale-color assertion failed. |
+| Controlled matching observation | Established. Framework then published the measured current ID `hW9Kg/BkwxYArAMD`, and cdint had the same signed observation before and after capture. Both displayed IDs matched. The capture showed `converged with 1 peer` and both green classes. The runner stopped on the earlier red assertion, so its final green assertion did not execute. The exact green predicate passed when evaluated separately against the retained capture. |
+
+This is network recovery with controlled awareness/UI evidence. The red observation was established by normal relay awareness publication. The remaining UI failure is the main status in the captured stale state. The test did not establish that natural restart timing produces that state or how long the main status remained green.
+
+Retained the runner used, logs, signed observation records, browser PNG/JSON, and node state in `/tmp/jj169b-controlled-recovery.nxh6xpKc`. The failed setup attempt retains its evidence under `/tmp/jj169b-controlled-recovery.b3EbHqZo`. The local and remote runtime/profile inventories matched their pre-run state. Removed the private source, caches, and transient local browser directory after verification. No commit was made. DR-rubaj and the incomplete-frame issue remain open.
+
+Next: Review the stale-state main-status evidence before choosing a follow-up. Preserve both controlled replica gates and both UI assertions.
+
+### DI-nison local awareness status regression on the original bundle
+
+Locked DI-nison before adding `TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges`. Ran it from an archive of `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc` with only the named test added. The archived `web/app.js` matched the tracked original byte for byte. The isolated runtime used Go 1.24.13, Node 22.22.1, Chrome 158.0.8127.36, the installed offline Go proxy, and copied pinned browser and sidecar dependencies.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges$' -count=1 -v -timeout=90s
+```
+
+The regression failed as expected (exit 1, test 3.27s, package 3.277s). One Chrome document received matching, stale, and matching observations from the same fictional peer through normal relay awareness. The test held only the browser's document-state refresh responses. It released one response while the stale observation remained active, and recorded all five phases before evaluating the status assertions. The local and initial matching peer ID was `hW9Kg/P346UA0QEC`. The stale observation was `hW9Kg80LueAAzwEC`.
+
+| Phase | Convergence pill | Main status | State responses held / applied |
+| --- | --- | --- | --- |
+| Matching baseline | Green `converged with 1 peer` | Green `ready` | 1 / 0 |
+| Stale observation received | Red `not converged` | Green `ready` | 1 / 0 |
+| Another refresh response held | Red `not converged` | Green `ready` | 2 / 0 |
+| One response released while the peer stayed stale | Red `not converged` | Red `not converged` | 2 / 1 |
+| Matching restored with further refreshes held | Green `converged with 1 peer` | Green `ready` | 2 / 1 |
+
+The main status stayed green across a refresh interval with no completed state response and turned red after the single controlled release. A matching awareness event alone cleared that red status on this otherwise healthy connection. That final green capture does not test a disconnected, pending, transport-error, or failed-delivery state. The evidence supports recomputing both indicators on awareness updates from the latest transport, pending-edit, and delivery inputs. The priority order and candidate verification await separate approval.
+
+No held response timed out. The test released remaining responses and restored its browser wrapper during teardown. `errcheck ./...` passed in the isolated archive. No owned process remained. Removed `/tmp/jj169b-replica-ui-status.W2bX8xk2` after recording the observations and verified its absence (exit 0). No product code, browser bundle, existing assertion, recovery runner, or proof bridge changed in this step. The physical-host recovery proof was not rerun and remains failed. DR-rubaj and the incomplete-frame issue remain open.
+
+Next: Review the product status precedence and lock it separately before modifying the browser implementation.
+
+### DI-donoh candidate status verification
+
+Locked DI-donoh separately from the DI-nison test. The common browser status refresh now resolves the main indicator in this order: disconnected, transport error, unsynced or syncing, connecting, failed delivery, replica mismatch, then ready. Awareness observations and periodic relay state refreshes recompute from stored inputs. A sync transport error clears only on a connected relay's explicit ready event with no pending edits. A surfaced awareness error clears on successful awareness connection or when the editor changes to newly initialized clients. Matching peers do not clear transport errors or bypass pending or failed-delivery state.
+
+Verified from `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc` plus the locked browser source changes and the unchanged DI-nison regression. The archive used Go 1.24.13, Node 22.22.1, Chrome 158.0.8127.36, the installed offline Go proxy, and pinned copies matching 27 browser and four sidecar lockfile versions. The checked-in bundle was rebuilt from those sources and matched the bundle embedded by the browser test.
+
+| Check | Result |
+| --- | --- |
+| `node --test web/src/editor-status.test.mjs` | Both focused unit tests passed, including matched and stale observations with active blockers and the connected-ready requirement. |
+| `cd web && npm test` | 104 passed, zero failures or skips. |
+| `cd web && npm run build` | Passed. Regenerated `web/app.js`. |
+| `go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges$' -count=1 -v -timeout=90s` | Passed, exit 0 (test 4.46s, package 4.461s). Both indicators turned red on the stale awareness event before any state refresh was applied. They stayed red while another response was held and after releasing one response. Both returned green on matching awareness with subsequent refreshes still held. No held response timed out. |
+
+This verifies the local awareness-to-status path with the candidate bundle. The original-bundle failure remains recorded separately under DI-nison, and the failed two-host recovery result under DI-hubis remains unchanged. No physical-host proof or full Go suite was rerun. The recovery runner, bridge, and existing recovery assertions were unchanged for DI-donoh.
+
+No owned process remained. Removed `/tmp/jj169b-replica-ui-status.5sfYdWFx` after recording results and verified the directory was absent (exit 0). The current diff remains uncommitted. DR-rubaj and the incomplete-frame issue remain open.
+
+Next: Review the candidate diff and local verification before committing or authorizing any physical-host rerun.
+
+### DI-jofol awareness transport recovery amendment
+
+Verified the DI-jofol working-tree candidate over `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc` in `/tmp/jj169b-awareness-recovery.2qR6rNwo` using pinned local dependencies, fictional document content, and fixture-owned Chrome profiles. The decision was recorded before editing.
+
+The active awareness client tracks send and receive observations independently. A validated same-document snapshot from a successful HTTP GET or the active live channel confirms receive recovery. An accepted HTTP POST confirms send recovery. Live socket `send()` has no acceptance signal. Observations from replaced clients and older operations cannot clear newer errors. DI-donoh status precedence and the wire format are unchanged.
+
+| Command | Result |
+| --- | --- |
+| `cd web && npm run build` | Exit 0. Regenerated `web/app.js` and verified byte equality between the isolated and working copies. |
+| `cd web && npm test` | Exit 0. All 105 tests passed, including the awareness transport and status precedence tests. |
+| `go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserClearsAwarenessErrorAfterConfirmedRecovery$' -count=1 -v -timeout=90s` | Exit 0 (4.59s). Local selection, a state refresh, and an older matching response retained the newer receive error. A newer valid GET cleared only the receive error. The send error persisted while the recovery POST was held and cleared after the relay accepted it. |
+| `go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges$' -count=1 -v -timeout=90s` | Exit 0 (3.97s and 4.21s). The unchanged regression verified both indicators across matching, stale, and matching observations. |
+| `GOFLAGS="-mod=readonly -modcacherw" errcheck ./...` and `git diff --check` | Both exited 0. |
+
+Four earlier attempts of the new recovery fixture exited 1 before observing a post-start receive error. The first (7.47s) never saw the held GET because the served page selected WebRTC. The next three (7.06s, 7.40s, 7.37s) reached the GET hold but timed out waiting for the 503 status. The last of those stopped at three total awareness GETs with `ready` still displayed. The final fixture selects polling through the test server, waits for a scheduled GET before arming the hold, and bypasses Chrome's same-URL cache queue for its awareness GETs. The bundle and assertions were unchanged across these fixture setup corrections. The pinned Chrome driver logged event decode warnings during the successful runs.
+
+No fixture-owned process remained after local verification. Removed `/tmp/jj169b-awareness-recovery.2qR6rNwo` and verified its absence. This local run did not include a physical-host proof or the full suite. The earlier failed two-host result is preserved. DR-rubaj and the incomplete-frame issue remain open. The Pion comparison remains unrun.
+
+### Current candidate physical-host recovery
+
+Framework and cdint passed SSH and display preflight. Framework used Chrome 158 and Go 1.24.13, and cdint used Chrome 146 under its existing Wayland session. As in the earlier proofs, Framework built both hosts' relay and bridge binaries from the same candidate. cdint's checkout was left untouched. The candidate was the `721b5732b92a089deb7db0c29b9d4e7a21e1d2dc` archive plus the checksummed implementation and regression files for DI-hubis, DI-nison, DI-donoh, and DI-jofol.
+
+`DTLS_REMOTE_SSH=cdint DTLS_RECOVERY_ARTIFACTS="$root/artifacts/recovery" make dtls-two-host-recovery-proof` ran 04:47:31–04:49:11 UTC on 2026-12-27 and exited 0. The original and corrected DI-hubis failures above remain separate runs.
+
+- The proxy logged 42 drop and duplication events. Exact-envelope replay returned `accepted` and the post-duplicate receiver count remained one. After restart, both nodes saved the same full text and replica bytes and each retained exactly two document records. Both headed cdint captures rendered the recovered text.
+- The controlled stale pair showed local `hW9Kg+a62OEArAMD` and peer `hW9Kg20QdvwAkQIC`. Both indicators showed `not converged` with `status-error`.
+- The controlled matching pair showed `hW9Kg+a62OEArAMD` for both IDs. Convergence showed `converged with 1 peer` and the main indicator showed `ready`, both with `status-ready`.
+
+The matching local and remote runtime inventories verified removal of the proof's runtime directories and Chrome profiles. Retained the candidate checksum manifest, runner, and proof evidence in `/tmp/jj169b-awareness-qualification.ZfO1C4PZ/artifacts`. The status evidence comes from controlled awareness publications, with network loss and restart exercised by the existing runner.
+
+### Current candidate headed collaboration checks
+
+| Command | UTC interval (2026-12-27) | Result |
+| --- | --- | --- |
+| `DTLS_REMOTE_SSH=cdint DTLS_BROWSER_ARTIFACTS="$root/artifacts/browser" make dtls-two-host-browser-proof` | 04:50:25–04:51:24 | Exit 0. Headed browsers converged in both directions and passed the text, replica, presence, and both status-indicator assertions. |
+| `DTLS_REMOTE_SSH=cdint DTLS_NVM_BROWSER_ARTIFACTS="$root/artifacts/neovim-browser" make dtls-two-host-neovim-browser-proof` | 04:51:24–04:52:15 | Exit 0. The actual Neovim plugin and headed cdint browser converged in both directions and passed the rendered text, persisted replica, and presence assertions. |
+
+Both runs used the same checksummed candidate and existing assertion and deadline settings. Their local and remote runtime/profile inventories matched the starting inventories after cleanup.
+
+### Current candidate full check and reconnect proofs
+
+`make check` ran unchanged from 04:52:16 to 04:54:15 UTC on 2026-12-27 and exited 0. `go vet ./...`, `go test ./...`, and `errcheck ./...` passed. The service package took 111.506s and transport took 16.028s. All 105 web tests passed, and both the browser and sidecar bundles built. The candidate source and tracked browser bundle matched the proof checksum manifest after the build.
+
+Ran the two DI-mafan proofs in separate processes using the existing opt-in flag and unchanged assertions:
+
+```sh
+GRID_EDITOR_RECONNECT_PROOF=1 go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed$' -count=1 -v -timeout=90s
+GRID_EDITOR_RECONNECT_PROOF=1 go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowsersRecoverFromOlderSnapshotAfterRelayRestart$' -count=1 -v -timeout=90s
+```
+
+| Proof | Result |
+| --- | --- |
+| Offline replay into the accepted feed | Exit 0 (6.32s). Both browsers and the replay of seven accepted records agreed, including the offline edits. |
+| Older snapshot after relay restart | Exit 0 (10.92s). Fresh browsers and accepted-feed replay agreed after restart. |
+
+The previous failed full checks remain recorded above. The intermittent incomplete-frame failure was not reproduced in this qualification and remains open under DR-rubaj. The Pion comparison remains unrun.
+
+Verified no fixture-owned processes remained, compared both hosts' final runtime inventories against preflight, and removed the qualification archive, caches, and transient data (exit 0). Only the proof evidence under `/tmp/jj169b-awareness-qualification.ZfO1C4PZ/artifacts` was retained.
+
+Next: Keep the qualified candidate evidence with the branch and track the intermittent incomplete-frame failure under DR-rubaj.

@@ -27383,6 +27383,7 @@ var RelayAwarenessClient = class {
     this.heartbeatTimer = null;
     this.socket = null;
     this.transport = "polling";
+    this.transportOperation = 0;
     this.capabilities = options.capabilities || {};
   }
   on(event, callback) {
@@ -27394,8 +27395,18 @@ var RelayAwarenessClient = class {
   off(event, callback) {
     this.listeners.get(event)?.delete(callback);
   }
-  emit(event, value) {
-    this.listeners.get(event)?.forEach((callback) => callback(value));
+  emit(event, value, details) {
+    this.listeners.get(event)?.forEach((callback) => callback(value, details));
+  }
+  async observeTransport(direction, perform) {
+    const operation = ++this.transportOperation;
+    try {
+      if (await perform()) {
+        this.emit("transport-recovered", { direction, operation });
+      }
+    } catch (error) {
+      this.emit("error", error, { direction, operation });
+    }
   }
   getStates() {
     const states = new Map(this.remoteStates);
@@ -27425,9 +27436,7 @@ var RelayAwarenessClient = class {
     await this.broadcast();
     await this.poll();
     this.startHeartbeat();
-    this.pollTimer = window.setInterval(() => {
-      this.poll().catch((error) => this.emit("error", error));
-    }, 350);
+    this.pollTimer = window.setInterval(() => this.observeTransport("receive", () => this.poll()), 350);
   }
   disconnect() {
     if (this.pollTimer !== null) {
@@ -27470,8 +27479,11 @@ var RelayAwarenessClient = class {
         });
       });
       socket.addEventListener("message", (event) => {
+        if (this.socket !== socket) {
+          return;
+        }
         try {
-          this.handleSocketMessage(event.data);
+          this.handleSocketMessage(event.data, settled);
           if (!settled) {
             settled = true;
             resolve();
@@ -27482,20 +27494,24 @@ var RelayAwarenessClient = class {
             reject(error);
             return;
           }
-          this.emit("error", error);
         }
       });
       socket.addEventListener("error", () => {
+        if (this.socket !== socket) {
+          return;
+        }
         const error = new Error("awareness websocket failed");
         if (!settled) {
           settled = true;
           reject(error);
           return;
         }
-        this.emit("error", error);
+        this.emit("error", error, { direction: "receive", operation: ++this.transportOperation });
       });
       socket.addEventListener("close", () => {
-        this.socket = null;
+        if (this.socket === socket) {
+          this.socket = null;
+        }
       });
     });
     this.startHeartbeat();
@@ -27506,17 +27522,34 @@ var RelayAwarenessClient = class {
     const socket = live.channel;
     this.socket = socket;
     const ready = new Promise((resolve, reject) => {
+      let settled = false;
       socket.addEventListener("message", (event) => {
+        if (this.socket !== socket) {
+          return;
+        }
         try {
-          this.handleSocketMessage(event.data);
+          this.handleSocketMessage(event.data, settled);
+          settled = true;
           resolve();
         } catch (error) {
           reject(error);
         }
       });
-      socket.addEventListener("error", () => reject(new Error("awareness webrtc channel failed")));
+      socket.addEventListener("error", () => {
+        if (this.socket !== socket) {
+          return;
+        }
+        const error = new Error("awareness webrtc channel failed");
+        if (!settled) {
+          reject(error);
+          return;
+        }
+        this.emit("error", error, { direction: "receive", operation: ++this.transportOperation });
+      });
       socket.addEventListener("close", () => {
-        this.socket = null;
+        if (this.socket === socket) {
+          this.socket = null;
+        }
       });
     });
     await live.ready;
@@ -27550,6 +27583,7 @@ var RelayAwarenessClient = class {
       });
     }
     this.emit("change");
+    return payload.document_id === this.documentID && Array.isArray(payload.awareness);
   }
   async broadcast() {
     if (isLiveConnectionOpen(this.socket)) {
@@ -27589,18 +27623,17 @@ var RelayAwarenessClient = class {
     if (!response.ok) {
       throw new Error(`awareness POST failed: ${response.status}`);
     }
+    return true;
   }
   startHeartbeat() {
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
     }
-    this.heartbeatTimer = window.setInterval(() => {
-      this.broadcast().catch((error) => this.emit("error", error));
-    }, 5e3);
+    this.heartbeatTimer = window.setInterval(() => this.observeTransport("send", () => this.broadcast()), 5e3);
   }
   updateSelection(anchor, head) {
     this.selection = { anchor, head };
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
   updateCursor(anchor) {
@@ -27608,17 +27641,17 @@ var RelayAwarenessClient = class {
   }
   setTyping(typing) {
     this.typing = typing;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
   setName(name2) {
     this.user.name = name2;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
   setColor(color) {
     this.user.color = color;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
   setReplicaCID(replicaCID) {
@@ -27626,34 +27659,46 @@ var RelayAwarenessClient = class {
       return;
     }
     this.replicaCID = replicaCID;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
-  handleSocketMessage(raw) {
-    const payload = JSON.parse(raw);
-    if (payload.type === "awareness-state") {
-      this.remoteStates.clear();
-      for (const peer of payload.awareness || []) {
-        this.remoteStates.set(peer.participant_id, {
-          user: {
-            name: peer.display_name || peer.author,
-            color: peer.color || "#999999"
-          },
-          selection: {
-            anchor: peer.cursor || 0,
-            head: peer.head || peer.cursor || 0
-          },
-          typing: Boolean(peer.typing),
-          lastSeenAt: peer.last_seen_at || null,
-          embodiment: peer.embodiment || "",
-          replicaCID: peer.replica_cid || ""
-        });
+  handleSocketMessage(raw, established) {
+    const operation = ++this.transportOperation;
+    let direction = "receive";
+    try {
+      const payload = JSON.parse(raw);
+      if (payload.type === "error") {
+        direction = "send";
+        throw new Error(payload.message || "awareness websocket error");
       }
-      this.emit("change");
-      return;
-    }
-    if (payload.type === "error") {
-      throw new Error(payload.message || "awareness websocket error");
+      if (payload.type === "awareness-state") {
+        this.remoteStates.clear();
+        for (const peer of payload.awareness || []) {
+          this.remoteStates.set(peer.participant_id, {
+            user: {
+              name: peer.display_name || peer.author,
+              color: peer.color || "#999999"
+            },
+            selection: {
+              anchor: peer.cursor || 0,
+              head: peer.head || peer.cursor || 0
+            },
+            typing: Boolean(peer.typing),
+            lastSeenAt: peer.last_seen_at || null,
+            embodiment: peer.embodiment || "",
+            replicaCID: peer.replica_cid || ""
+          });
+        }
+        this.emit("change");
+        if (established && payload.document_id === this.documentID && Array.isArray(payload.awareness)) {
+          this.emit("transport-recovered", { direction, operation });
+        }
+      }
+    } catch (error) {
+      if (!established) {
+        throw error;
+      }
+      this.emit("error", error, { direction, operation });
     }
   }
 };
@@ -32410,6 +32455,35 @@ function commonSuffix(left, right, prefix) {
   return index;
 }
 
+// src/editor-status.js
+function resolveEditorStatus({ relayStatus, transportError, pendingChanges, peerDelivery, replicasDiverged }) {
+  const { phase, connected, message } = relayStatus;
+  if (phase === "disconnected" || phase === "ready" && connected !== true) {
+    return { phase: "disconnected", text: message || "relay disconnected", autosave: "auto-save paused" };
+  }
+  if (transportError || phase === "error") {
+    return { phase: "error", text: transportError || message || "sync error", autosave: "auto-save error" };
+  }
+  if (phase === "syncing") {
+    return { phase: "syncing", text: "syncing\u2026", autosave: "auto-save syncing" };
+  }
+  if (phase === "unsynced" || pendingChanges > 0) {
+    return { phase: "unsynced", text: "unsynced local changes", autosave: "auto-save pending" };
+  }
+  if (phase !== "ready") {
+    return { phase: "connecting", text: "connecting\u2026", autosave: "auto-save connecting" };
+  }
+  const blocked = peerDelivery.filter((peer) => Number(peer.failed || 0) > 0);
+  if (blocked.length > 0) {
+    const pending = blocked.reduce((total, peer) => total + Number(peer.pending || 0), 0);
+    return { phase: "error", text: "direct DTLS retry: " + pending + " pending", autosave: "peer delivery pending" };
+  }
+  if (replicasDiverged) {
+    return { phase: "error", text: "not converged", autosave: "peer replica differs" };
+  }
+  return { phase: "ready", text: "ready", autosave: "auto-save synced" };
+}
+
 // src/safe-storage.js
 function createMemoryStorage() {
   const data2 = /* @__PURE__ */ new Map();
@@ -33465,6 +33539,10 @@ var state = {
   metadata: normalizeMetadataRecord("demo", {}),
   traceEntries: [],
   tracePollTimer: null,
+  relayStatus: { phase: "connecting" },
+  syncTransportError: "",
+  awarenessTransport: /* @__PURE__ */ new Map(),
+  renderedEditorStatus: null,
   peerDelivery: []
 };
 participantEl.textContent = state.participantID;
@@ -33542,10 +33620,11 @@ function expireEmbeddedSession() {
   const text = pendingChanges ? state.relay.getText() : "";
   window.clearInterval(state.tracePollTimer);
   state.relay?.disconnect();
-  state.awareness?.disconnect();
+  const awareness = state.awareness;
+  state.awareness = null;
+  awareness?.disconnect();
   state.editor?.destroy();
   state.relay = null;
-  state.awareness = null;
   state.editor = null;
   state.remoteSession = null;
   if (pendingChanges) {
@@ -33577,7 +33656,9 @@ async function bootDocument(documentID) {
   renderDocumentMeta(documentMeta);
   renderReview();
   state.relay?.disconnect();
-  state.awareness?.disconnect();
+  const previousAwareness = state.awareness;
+  state.awareness = null;
+  previousAwareness?.disconnect();
   state.editor?.destroy();
   if (state.tracePollTimer !== null) {
     window.clearInterval(state.tracePollTimer);
@@ -33636,6 +33717,11 @@ async function bootDocument(documentID) {
   state.awareness = awareness;
   state.relay = relay;
   state.editor = editor;
+  state.relayStatus = { phase: "connecting" };
+  state.syncTransportError = "";
+  state.awarenessTransport = /* @__PURE__ */ new Map();
+  state.renderedEditorStatus = null;
+  state.peerDelivery = [];
   applyPreferences(state.prefs);
   renderTransportSummary();
   const relayState = await loadRelayState(basePath);
@@ -33650,18 +33736,52 @@ async function bootDocument(documentID) {
     relay.requestSnapshotRefresh();
   });
   relay.on("status", (status) => {
-    renderStatus(status);
+    if (state.relay !== relay) {
+      return;
+    }
+    state.relayStatus = status;
+    if (status.phase === "error") {
+      state.syncTransportError = status.message || "sync error";
+    } else if (status.phase === "ready" && status.connected === true && status.pendingChanges === 0) {
+      state.syncTransportError = "";
+    }
+    if (status.phase === "disconnected") {
+      showToast("relay disconnected; retrying");
+    }
+    refreshEditorStatus(true);
     renderTransportSummary();
   });
   relay.on("error", (error) => {
-    setStatus("error", error.message);
-    showToast(error.message);
+    if (state.relay === relay) {
+      showToast(error.message);
+    }
   });
-  awareness.on("error", (error) => {
-    setStatus("error", error.message);
-    showToast(error.message);
+  const updateAwarenessTransport = ({ direction, operation }, error) => {
+    if (state.awareness !== awareness) {
+      return;
+    }
+    const previous = state.awarenessTransport.get(direction);
+    if (previous && operation <= previous.operation) {
+      return;
+    }
+    state.awarenessTransport.set(direction, { operation, error });
+    if (error || previous?.error) {
+      refreshEditorStatus();
+    }
+    if (error) {
+      showToast(error);
+    }
+  };
+  awareness.on("error", (error, details) => {
+    updateAwarenessTransport(details, error.message || "awareness unavailable");
+  });
+  awareness.on("transport-recovered", (details) => {
+    updateAwarenessTransport(details, "");
   });
   awareness.on("change", () => {
+    if (state.awareness !== awareness) {
+      return;
+    }
     const states = awareness.getStates();
     renderPeers(states);
     updateReplicaEvidence();
@@ -33738,18 +33858,13 @@ async function loadRelayState(basePath) {
 function applyRelayState(payload) {
   revisionEl.textContent = `messages: ${payload.message_count || 0}`;
   state.peerDelivery = Array.isArray(payload.peer_delivery) ? payload.peer_delivery : [];
-  renderPeerDeliveryHealth();
+  refreshEditorStatus();
 }
 function updateReplicaEvidence() {
   const localReplicaCID = state.relay?.getReplicaCID() || "";
   contentCIDEl.textContent = `local replica: ${localReplicaCID || "-"}`;
   state.awareness?.setReplicaCID(localReplicaCID);
-  const diverged = renderReplicaConvergence(localReplicaCID);
-  if (!diverged && statusEl.textContent === "not converged") {
-    setStatus("ready", "ready");
-    autosaveEl.textContent = "auto-save synced";
-  }
-  return diverged;
+  refreshEditorStatus();
 }
 function renderReplicaConvergence(localReplicaCID = state.relay?.getReplicaCID() || "") {
   const peers = Array.from(state.awareness?.getStates()?.entries() || []).filter(([participantID]) => participantID !== state.participantID).map(([, peer]) => peer).filter((peer) => peer.replicaCID);
@@ -33874,52 +33989,22 @@ function emitPeerNotifications(peers) {
   }
   state.visiblePeers = next;
 }
-function renderStatus(status) {
-  if (renderPeerDeliveryHealth()) {
+function refreshEditorStatus(force = false) {
+  const replicasDiverged = renderReplicaConvergence();
+  const status = resolveEditorStatus({
+    relayStatus: state.relayStatus,
+    transportError: state.syncTransportError || state.awarenessTransport.get("receive")?.error || state.awarenessTransport.get("send")?.error,
+    pendingChanges: state.relay?.pendingChanges || 0,
+    peerDelivery: state.peerDelivery,
+    replicasDiverged
+  });
+  const previous = state.renderedEditorStatus;
+  if (!force && previous?.phase === status.phase && previous.text === status.text && previous.autosave === status.autosave) {
     return;
   }
-  if (status.phase === "disconnected") {
-    showToast("relay disconnected; retrying");
-  }
-  if (status.phase === "ready" && status.connected) {
-    setStatus("ready", "ready");
-    autosaveEl.textContent = "auto-save synced";
-    return;
-  }
-  if (status.phase === "syncing" || status.phase === "unsynced") {
-    setStatus(status.phase, status.phase === "unsynced" ? "unsynced local changes" : "syncing\u2026");
-    autosaveEl.textContent = status.phase === "unsynced" ? "auto-save pending" : "auto-save syncing";
-    return;
-  }
-  if (status.phase === "connecting") {
-    setStatus("connecting", "connecting\u2026");
-    autosaveEl.textContent = "auto-save connecting";
-    return;
-  }
-  if (status.phase === "disconnected") {
-    setStatus("disconnected", status.message || "relay disconnected");
-    autosaveEl.textContent = "auto-save paused";
-    return;
-  }
-  if (status.phase === "error") {
-    setStatus("error", status.message || "sync error");
-    autosaveEl.textContent = "auto-save error";
-  }
-}
-function renderPeerDeliveryHealth() {
-  if (renderReplicaConvergence()) {
-    setStatus("error", "not converged");
-    autosaveEl.textContent = "peer replica differs";
-    return true;
-  }
-  const blocked = state.peerDelivery.filter((peer) => Number(peer.failed || 0) > 0);
-  if (blocked.length === 0) {
-    return false;
-  }
-  const pending = blocked.reduce((total, peer) => total + Number(peer.pending || 0), 0);
-  setStatus("error", `direct DTLS retry: ${pending} pending`);
-  autosaveEl.textContent = "peer delivery pending";
-  return true;
+  state.renderedEditorStatus = status;
+  setStatus(status.phase, status.text);
+  autosaveEl.textContent = status.autosave;
 }
 function setStatus(phase, text) {
   statusEl.textContent = text;

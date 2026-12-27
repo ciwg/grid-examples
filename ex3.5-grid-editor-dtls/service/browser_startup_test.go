@@ -859,6 +859,374 @@ func runNeovimRecoveryNode(t *testing.T, root, documentID string) {
 	}
 }
 
+func TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges(t *testing.T) {
+	chrome, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("google-chrome not available")
+	}
+	app := newLifecycleApp(t, t.TempDir())
+	current, _, err := app.CreateDocument(service.DocumentCreateRequest{
+		Title: "Replica status proof", Format: "markdown", Content: []byte("Fictional current replica"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	older, _, err := app.CreateDocument(service.DocumentCreateRequest{
+		Title: "Alternate replica for awareness", Format: "markdown", Content: []byte("Fictional stale replica"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	olderReplica := app.State(older.DocumentID).ReplicaBase64
+	if len(olderReplica) < 16 {
+		t.Fatal("stale fixture has no saved replica")
+	}
+	staleID := olderReplica[:16]
+	server := httptest.NewServer(service.NewServer(app).Handler())
+	defer server.Close()
+
+	type statusSample struct {
+		LocalID       string `json:"localID"`
+		PeerID        string `json:"peerID"`
+		Convergence   string `json:"convergence"`
+		ConvergenceUI string `json:"convergenceUI"`
+		Status        string `json:"status"`
+		StatusUI      string `json:"statusUI"`
+		Held          int    `json:"held"`
+		Refreshes     int    `json:"refreshes"`
+		Expired       int    `json:"expired"`
+	}
+	type phaseSample struct {
+		name      string
+		status    statusSample
+		converged bool
+	}
+	var phases []phaseSample
+	runHeadlessBrowserSnapshot(t, chrome, server.URL, current.DocumentID,
+		chromedp.ActionFunc(func(ctx context.Context) (result error) {
+			// Intent: Separate an awareness change from the real state refresh
+			// that may subsequently repaint the main status. Release held
+			// responses on exit, with a short per-response fallback. Source: DI-nison.
+			const installProbe = `(() => {
+				const originalFetch = window.fetch;
+				const revision = document.querySelector("#revision");
+				const probe = { pending: new Set(), held: 0, refreshes: 0, expired: 0 };
+				const observer = new MutationObserver(() => { probe.refreshes++; });
+				observer.observe(revision, { childList: true, subtree: true, characterData: true });
+				window.fetch = function(input, options) {
+					const url = new URL(input instanceof Request ? input.url : input, location.href);
+					const method = options?.method ?? (input instanceof Request ? input.method : "GET");
+					const response = originalFetch.call(window, input, options);
+					if (method !== "GET" || !url.pathname.endsWith("/state")) return response;
+					return response.then((value) => new Promise((resolve) => {
+						const release = () => {
+							clearTimeout(deadline);
+							probe.pending.delete(release);
+							resolve(value);
+						};
+						const deadline = setTimeout(() => { probe.expired++; release(); }, 5000);
+						probe.pending.add(release);
+						probe.held++;
+					}));
+				};
+				probe.releaseOne = () => {
+					const release = probe.pending.values().next().value;
+					if (!release) return false;
+					release();
+					return true;
+				};
+				probe.stop = () => {
+					window.fetch = originalFetch;
+					for (const release of probe.pending) release();
+					observer.disconnect();
+				};
+				window.replicaStatusProbe = probe;
+				return document.querySelector("#content-cid").textContent.replace(/^local replica: /, "");
+			})()`
+			var currentID string
+			if err := chromedp.Evaluate(installProbe, &currentID).Do(ctx); err != nil {
+				return err
+			}
+			defer func() {
+				result = errors.Join(result, chromedp.Evaluate("window.replicaStatusProbe.stop()", nil).Do(ctx))
+			}()
+			if currentID == "" || currentID == "-" || currentID == staleID {
+				return fmt.Errorf("fixture did not establish distinct current and stale replica IDs: %q and %q", currentID, staleID)
+			}
+			publish := func(replicaID string) error {
+				return app.UpdateAwareness(current.DocumentID, "fictional-status-peer", 0, 0, false,
+					"Fictional peer", "#d66f1d", "browser", replicaID)
+			}
+			record := func(name, peerID string, heldAfter, refreshedAfter int, converged bool) (statusSample, error) {
+				var sample statusSample
+				err := chromedp.PollFunction(`(localID, peerID, heldAfter, refreshedAfter) => {
+					const text = (id) => document.getElementById(id).textContent;
+					const probe = window.replicaStatusProbe;
+					if (text("content-cid") !== "local replica: " + localID ||
+						text("peer-replica") !== "peer observed replica: " + peerID ||
+						probe.held <= heldAfter || probe.refreshes <= refreshedAfter) return false;
+					return {localID, peerID, convergence: text("convergence"),
+						convergenceUI: document.getElementById("convergence").className,
+						status: text("status"), statusUI: document.getElementById("status").className,
+						held: probe.held, refreshes: probe.refreshes, expired: probe.expired};
+				}`, &sample, chromedp.WithPollingArgs(currentID, peerID, heldAfter, refreshedAfter),
+					chromedp.WithPollingTimeout(3*time.Second)).Do(ctx)
+				if err != nil {
+					return statusSample{}, fmt.Errorf("observe %s with peer %q: %w", name, peerID, err)
+				}
+				phases = append(phases, phaseSample{name: name, status: sample, converged: converged})
+				t.Logf("%s: local=%q peer=%q convergence=%q (%s) main=%q (%s) held=%d refreshes=%d expired=%d",
+					name, sample.LocalID, sample.PeerID, sample.Convergence, sample.ConvergenceUI,
+					sample.Status, sample.StatusUI, sample.Held, sample.Refreshes, sample.Expired)
+				return sample, nil
+			}
+
+			if err := publish(currentID); err != nil {
+				return err
+			}
+			matching, err := record("matching before stale awareness", currentID, 0, -1, true)
+			if err != nil {
+				return err
+			}
+			if err := publish(staleID); err != nil {
+				return err
+			}
+			stale, err := record("stale awareness before a refresh", staleID, -1, -1, false)
+			if err != nil {
+				return err
+			}
+			held, err := record("stale awareness while another refresh is held", staleID, stale.Held, -1, false)
+			if err != nil {
+				return err
+			}
+			var released bool
+			if err := chromedp.Evaluate("window.replicaStatusProbe.releaseOne()", &released).Do(ctx); err != nil {
+				return err
+			}
+			if !released {
+				return errors.New("fixture had no held response to release")
+			}
+			refreshed, err := record("stale awareness after one released refresh", staleID, -1, held.Refreshes, false)
+			if err != nil {
+				return err
+			}
+			if err := publish(currentID); err != nil {
+				return err
+			}
+			restored, err := record("matching awareness restored with refreshes held", currentID, -1, -1, true)
+			if err != nil {
+				return err
+			}
+			if stale.Refreshes != matching.Refreshes || held.Refreshes != matching.Refreshes ||
+				refreshed.Refreshes != held.Refreshes+1 || restored.Refreshes != refreshed.Refreshes || restored.Expired != 0 {
+				return errors.New("fixture did not isolate the awareness phases from document-state refreshes")
+			}
+			return nil
+		}),
+	)
+	for _, phase := range phases {
+		wantConvergence, wantStatus, wantClass := "not converged", "not converged", "status-error"
+		if phase.converged {
+			wantConvergence, wantStatus, wantClass = "converged with 1 peer", "ready", "status-ready"
+		}
+		if phase.status.Convergence != wantConvergence || phase.status.Status != wantStatus ||
+			!strings.Contains(phase.status.ConvergenceUI, wantClass) || !strings.Contains(phase.status.StatusUI, wantClass) {
+			t.Errorf("%s: want convergence=%q and main=%q with both classes containing %q", phase.name, wantConvergence, wantStatus, wantClass)
+		}
+	}
+}
+
+func TestHeadlessBrowserClearsAwarenessErrorAfterConfirmedRecovery(t *testing.T) {
+	chrome, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("google-chrome not available")
+	}
+	app := newLifecycleApp(t, t.TempDir())
+	document, _, err := app.CreateDocument(service.DocumentCreateRequest{
+		Title: "Awareness recovery proof", Format: "markdown", Content: []byte("Fictional awareness recovery"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var holdOldRead, failRead, failWrite, holdWrite atomic.Bool
+	var awarenessReads atomic.Int32
+	pollingStarted := make(chan struct{})
+	oldReadStarted, oldReadRelease := make(chan struct{}), make(chan struct{})
+	writeStarted, writeRelease := make(chan struct{}), make(chan struct{})
+	releaseOldRead := sync.OnceFunc(func() { close(oldReadRelease) })
+	releaseWrite := sync.OnceFunc(func() { close(writeRelease) })
+	signalWrite := sync.OnceFunc(func() { close(writeStarted) })
+	writeRejected := make(chan struct{}, 1)
+	handler := service.NewServerWithBrowserTransport(app, "polling").Handler()
+	path := "/api/local/documents/" + document.DocumentID + "/awareness"
+	waitForRelease := func(writer http.ResponseWriter, request *http.Request, release <-chan struct{}) bool {
+		timer := time.NewTimer(8 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-release:
+			return true
+		case <-request.Context().Done():
+			return false
+		case <-timer.C:
+			http.Error(writer, "fixture response hold timed out", http.StatusGatewayTimeout)
+			t.Error("fixture response hold timed out")
+			return false
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		// Intent: Let the real polling transport see a newer failed read before
+		// receiving the older successful response. Gate the successful write
+		// separately so a local selection or read cannot stand in for it.
+		// Source: DI-jofol.
+		if request.URL.Path == path {
+			switch request.Method {
+			case http.MethodGet:
+				if awarenessReads.Add(1) == 2 {
+					close(pollingStarted)
+				}
+				if holdOldRead.Swap(false) {
+					close(oldReadStarted)
+					if waitForRelease(writer, request, oldReadRelease) {
+						handler.ServeHTTP(writer, request)
+					}
+					return
+				}
+				if failRead.Load() {
+					http.Error(writer, "fictional retryable read failure", http.StatusServiceUnavailable)
+					return
+				}
+			case http.MethodPost:
+				if failWrite.Load() {
+					http.Error(writer, "fictional write rejection", http.StatusForbidden)
+					select {
+					case writeRejected <- struct{}{}:
+					default:
+					}
+					return
+				}
+				if holdWrite.Load() {
+					signalWrite()
+					if !waitForRelease(writer, request, writeRelease) {
+						return
+					}
+				}
+			}
+		}
+		handler.ServeHTTP(writer, request)
+	}))
+	defer server.Close()
+	allocator, stopAllocator := chromedp.NewExecAllocator(context.Background(), append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.ExecPath(chrome), chromedp.UserDataDir(filepath.Join(t.TempDir(), "chrome-profile")),
+		chromedp.Flag("headless", true), chromedp.Flag("no-sandbox", true),
+	)...)
+	browser, stopBrowser := chromedp.NewContext(allocator)
+	defer stopBrowser()
+	ctx, stopTest := context.WithTimeout(browser, 25*time.Second)
+	defer func() {
+		releaseOldRead()
+		releaseWrite()
+		deadline, _ := t.Deadline()
+		if err := closeHeadlessBrowser(browser, deadline, chromedp.Cancel, stopTest, stopAllocator); err != nil {
+			t.Error(err)
+		}
+	}()
+	run := func(actions ...chromedp.Action) {
+		t.Helper()
+		if err := chromedp.Run(ctx, actions...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait := func(event <-chan struct{}, name string) {
+		t.Helper()
+		select {
+		case <-event:
+		case <-time.After(4 * time.Second):
+			t.Fatalf("waiting for %s", name)
+		}
+	}
+	statusIs := func(message string) chromedp.Action {
+		return chromedp.ActionFunc(func(ctx context.Context) error {
+			if err := chromedp.PollFunction(`message => document.querySelector("#status").textContent === message`,
+				nil, chromedp.WithPollingArgs(message), chromedp.WithPollingTimeout(4*time.Second)).Do(ctx); err != nil {
+				var shown string
+				statusErr := chromedp.Evaluate(`document.querySelector("#status")?.textContent`, &shown).Do(ctx)
+				return errors.Join(fmt.Errorf("wanted status %q, last shown %q after %d awareness GETs: %w",
+					message, shown, awarenessReads.Load(), err), statusErr)
+			}
+			return nil
+		})
+	}
+	selection := func(anchor int) chromedp.Action {
+		return chromedp.PollFunction(`anchor => {
+			document.querySelector("#editor .cm-content").cmTile.root.view.dispatch({selection: {anchor}});
+			return true;
+		}`, nil, chromedp.WithPollingArgs(anchor), chromedp.WithPollingTimeout(4*time.Second))
+	}
+	run(chromedp.Navigate(server.URL+"/?doc="+document.DocumentID),
+		chromedp.WaitVisible("#editor .cm-content", chromedp.ByQuery), statusIs("ready"))
+	var localReplica string
+	run(chromedp.Evaluate(`document.querySelector("#content-cid").textContent.replace(/^local replica: /, "")`, &localReplica))
+
+	// The main editor can become ready before awareness finishes its initial
+	// GET. Wait for its first scheduled poll before holding a response.
+	wait(pollingStarted, "first scheduled awareness GET")
+	// Intent: Bypass Chrome's same-URL cache queue so a real later GET can
+	// finish while the earlier response is held. Source: DI-jofol.
+	run(chromedp.Evaluate(`(() => {
+		const fetch = window.fetch;
+		window.fetch = (url, options) => fetch.call(window, url,
+			typeof url === "string" && url.endsWith("/awareness") && !options?.method
+				? {...options, cache: "no-store"} : options);
+	})()`, nil))
+	holdOldRead.Store(true)
+	wait(oldReadStarted, "older awareness GET")
+	failRead.Store(true)
+	const readError = "awareness GET failed: 503"
+	const writeError = "awareness POST failed: 403"
+	run(statusIs(readError))
+	run(chromedp.Evaluate(`(() => {
+		const status = document.querySelector("#status");
+		window.awarenessRecoveryTrace = [status.textContent];
+		new MutationObserver(() => window.awarenessRecoveryTrace.push(status.textContent))
+			.observe(status, {childList: true});
+		const revision = document.querySelector("#revision");
+		window.awarenessRecoveryRefreshes = 0;
+		new MutationObserver(() => { window.awarenessRecoveryRefreshes++; })
+			.observe(revision, {childList: true});
+	})()`, nil))
+	failWrite.Store(true)
+	run(selection(1))
+	wait(writeRejected, "rejected awareness POST")
+	run(chromedp.Poll(`window.awarenessRecoveryRefreshes > 0`, nil, chromedp.WithPollingTimeout(4*time.Second)), statusIs(readError))
+	if err := app.UpdateAwareness(document.DocumentID, "fictional-status-peer", 0, 0, false,
+		"Fictional peer", "#d66f1d", "browser", localReplica); err != nil {
+		t.Fatal(err)
+	}
+	releaseOldRead()
+	run(chromedp.PollFunction(`peer => document.querySelector("#peer-replica").textContent === "peer observed replica: " + peer`,
+		nil, chromedp.WithPollingArgs(localReplica), chromedp.WithPollingTimeout(4*time.Second)), statusIs(readError))
+	var trace []string
+	run(chromedp.Evaluate("window.awarenessRecoveryTrace", &trace))
+	for _, status := range trace {
+		if status != readError {
+			t.Fatalf("older read, matching awareness, or a timer cleared the newer receive error: %v", trace)
+		}
+	}
+	t.Log("Local selection, a state refresh, and an older successful matching snapshot retained the newer receive error.")
+
+	failRead.Store(false)
+	run(statusIs(writeError))
+	t.Log("A newer successful awareness GET cleared only the receive error.")
+	holdWrite.Store(true)
+	failWrite.Store(false)
+	run(selection(2))
+	wait(writeStarted, "held recovery POST")
+	run(statusIs(writeError))
+	releaseWrite()
+	run(statusIs("ready"))
+	t.Log("The send error persisted until the relay accepted the recovery POST.")
+}
+
 func TestHeadlessBrowserPublishesDeferredSnapshotAfterCatchUp(t *testing.T) {
 	chrome, err := exec.LookPath("google-chrome")
 	if err != nil {

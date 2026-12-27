@@ -245,6 +245,59 @@
 - Affects: `packetLossProxy`, including `retireFlow`, `recordProxyError`, `closing`, `workers`, and `proxyErr`, and the four approved regressions `TestPacketLossProxyContinuesAfterUpstreamWriteFailure`, `TestPacketLossProxyPreservesReplacement`, `TestPacketLossProxyReportsSharedListenerFailure`, and `TestPacketLossProxyDeliversAfterReceiverRestart` in the same test file. Verify the original helper then the candidate in one private `/tmp/jj169b-proxy-retirement.*` runtime. Run the unchanged browser-restart fixture once only after the focused checks pass, record separate outcomes and verified cleanup in the coordination report, and return the diff before committing.
 
 
+
+### DI-hubis
+
+- ID: DI-hubis
+- Date: 2026-12-27 04:09:18 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Under DR-rubaj and TODO ditaz.3, keep the physical-host recovery proof's network, loss, restart, and exactly-once assertions and explicitly establish its two awareness/UI input states. Re-publish Framework's actual captured older and current replica observations in order through the normal awareness endpoint, using a single fixture publisher. Require the expected local and peer IDs and accepted awareness observation around each capture before judging red or green.
+- Intent: Distinguish failure to establish the intended observation from a UI failure after that observation is established. Report network recovery plus controlled stale-to-matching awareness/UI verification. Preserve the earlier failed proof as historical evidence.
+- Constraints: Preserve full saved-replica equality, packet-loss behavior, delivery assertions, existing deadlines, and other bridge callers' default readiness gate. No app status injection, product, dependency, or deployment changes. Keep DR-rubaj and the incomplete-frame issue open.
+- Affects: `scripts/test-two-host-dtls-recovery.sh`, including `read_local_replica_id`, `publish_recovery_awareness`, `wait_for_recovery_awareness`, `assert_recovery_replica_pair`, and `start_remote_browser`. Add the opt-in `-expect-local-replica-id` and `-expect-peer-replica-id` flags, `ExpectLocalReplicaID`, `ExpectPeerReplicaID`, `browserTransportReadyExpression`, `replicaPairExpression`, and `browserProofSnapshot.matchesReplicaPair` in `cmd/grid-dtls-bridge/main.go`. Add the three approved regressions in `cmd/grid-dtls-bridge/main_test.go`.
+- Verification: Run the focused bridge tests and Bash syntax check, then one `DTLS_REMOTE_SSH=cdint make dtls-two-host-recovery-proof`. Use one private `/tmp/jj169b-controlled-recovery.*` root on Framework, the existing `/tmp/ex3.5-dtls-recovery-runtime.*` directories on both hosts, and `/tmp/grid-dtls-bridge-profile-*` profiles on cdint. Record separate results in the coordination report, verify transient cleanup, and retain proof evidence.
+
+
+
+### DI-nison
+
+- ID: DI-nison
+- Date: 2026-12-27 04:24:27 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Add only `TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges` in `service/browser_startup_test.go` under DR-rubaj and TODO ditaz.3. Drive matching, stale, and matching peer observations through normal local relay awareness. Record both browser indicators before a held document-state refresh completes, after releasing one refresh while stale, and after matching again. Record all phases before judging the indicators.
+- Intent: Establish whether awareness alone updates the convergence pill and main status together and whether a later relay-state refresh corrects a mismatch.
+- Constraints: Run the original bundle first with fictional content, isolated Chrome, bounded held responses, and explicit release during cleanup. Preserve all existing tests and assertions, the recovery runner and bridge, and the failed physical-host result. Product code, status precedence, and candidate verification require a separate decision.
+- Affects: The named Go regression, the coordination report, and one private `/tmp/jj169b-replica-ui-status.*` runtime for pinned inputs and logs. Verify cleanup and preserve DR-rubaj and the incomplete-frame issue.
+
+
+
+### DI-donoh
+
+- ID: DI-donoh
+- Date: 2026-12-27 04:28:52 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Under DR-rubaj and TODO ditaz.3, use `refreshEditorStatus` and `resolveEditorStatus` to render the browser's convergence evidence and main status from the current inputs. Main status precedence is disconnected, transport error, unsynced or syncing, connecting, failed delivery, replica mismatch, then ready.
+- Intent: Resolve the awareness-driven split reproduced under DI-nison without allowing a matching peer observation or a routine status repaint to make an unhealthy connection appear ready.
+- Constraints: Ready requires a connected relay reporting ready with no pending edit or higher-priority blocker. Keep active transport errors until an explicit valid recovery transition from the relevant transport. Recomputing awareness or timer-driven state must preserve the higher-priority inputs. Keep all recovery assertions and the failed physical-host result. No physical-host rerun under this decision.
+- Affects: `web/src/main.js`, new `web/src/editor-status.js`, new `web/src/editor-status.test.mjs`, and rebuilt `web/app.js`. Run the status unit tests, existing browser build, and candidate `TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges` under the separately approved isolated runtime. Record results before committing. DR-rubaj and the incomplete-frame issue remain open.
+
+
+
+### DI-jofol
+
+- ID: DI-jofol
+- Date: 2026-12-27 04:35:31 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Amend DI-donoh under DR-rubaj with client-local awareness transport recovery. Tag the existing error notifications with direction and operation order. Emit `transport-recovered` for a validated same-document HTTP or active-channel awareness snapshot on the receive path, or an accepted HTTP awareness write on the send path. In `web/src/main.js`, update only the corresponding latch for the active client and ignore older completions.
+- Intent: Clear a post-startup awareness error on confirmed recovery of the failed path without making selection changes, peer agreement, timer repaint, or socket send masquerade as recovery.
+- Constraints: Preserve disconnected, transport error, unsynced/syncing, connecting, failed delivery, replica mismatch, and ready precedence. No wire format or acknowledgment changes. Preserve the DI-nison stale/matching regression and the failed physical-host result. No physical-host rerun.
+- Affects: `web/src/relay-awareness.js`, `web/src/main.js`, `web/src/relay-awareness.test.mjs`, `service/browser_startup_test.go`, and rebuilt `web/app.js`. Verify transport recovery tests, both local Chrome regressions, and the existing build, then record results and cleanup before commit review.
+
+
 ## Work items
 
 - [x] ditaz.1 Copy Ex3 into the approved experimental directory.
@@ -254,7 +307,10 @@
   topology. [DR-rubaj](../DR/DR-rubaj-ex3-5-dtls-acceptance-proof-gap.md)
   tracks the remaining acceptance evidence.
 - [ ] ditaz.3 Add deterministic DTLS transport and full-feature parity tests.
-  Current failures remain open under DR-rubaj. See the
+  The DI-hubis, DI-nison, DI-donoh, and DI-jofol candidate passed the full
+  local check, both DI-mafan opt-in reconnect proofs, and all three physical
+  two-host proofs. The intermittent incomplete-frame issue remains open
+  under DR-rubaj. See the
   [coordination report](../ex3.5-grid-editor-dtls/docs/coordination-169/editor-comparison-status.md).
 - [x] ditaz.4 Document configuration, trust boundaries, recovery behavior, and
   verification commands. See the

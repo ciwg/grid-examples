@@ -39,6 +39,7 @@ remote_pid_file="$remote_runtime/relay.pid"
 remote_artifacts="$remote_runtime/artifacts"
 
 document_id="two-host-dtls-recovery"
+framework_participant="framework-recovery-browser"
 framework_name="Framework Recovery"
 framework_color="#1d6fd6"
 cdint_name="cdint"
@@ -107,13 +108,15 @@ run_local_browser() {
   local text=$2
   local stage_root="$artifact_root/$stage"
   mkdir -p "$stage_root"
-  "$local_bridge" -url "http://127.0.0.1:$local_http_port" -doc "$document_id" -participant framework-recovery-browser -display-name "$framework_name" -color "$framework_color" -artifacts "$stage_root" -timeout-seconds "$browser_timeout_seconds" -set-text "$text" >"$stage_root/stdout.json" 2>"$stage_root/stderr.log"
+  "$local_bridge" -url "http://127.0.0.1:$local_http_port" -doc "$document_id" -participant "$framework_participant" -display-name "$framework_name" -color "$framework_color" -artifacts "$stage_root" -timeout-seconds "$browser_timeout_seconds" -set-text "$text" >"$stage_root/stdout.json" 2>"$stage_root/stderr.log"
 }
 start_remote_browser() {
   local stage=$1
   local expected=$2
+  local local_replica_id=$3
+  local peer_replica_id=$4
   local stage_root="$remote_artifacts/$stage"
-  local arguments="$(shell_quote "$remote_bridge") -url http://127.0.0.1:$remote_http_port -doc $(shell_quote "$document_id") -participant cdint-recovery-browser -display-name $(shell_quote "$cdint_name") -color $(shell_quote "$cdint_color") -artifacts $(shell_quote "$stage_root") -timeout-seconds $(shell_quote "$browser_timeout_seconds") -ozone-platform $(shell_quote "${DTLS_REMOTE_OZONE_PLATFORM:-wayland}") -expect-text $(shell_quote "$expected")"
+  local arguments="$(shell_quote "$remote_bridge") -url http://127.0.0.1:$remote_http_port -doc $(shell_quote "$document_id") -participant cdint-recovery-browser -display-name $(shell_quote "$cdint_name") -color $(shell_quote "$cdint_color") -artifacts $(shell_quote "$stage_root") -timeout-seconds $(shell_quote "$browser_timeout_seconds") -ozone-platform $(shell_quote "${DTLS_REMOTE_OZONE_PLATFORM:-wayland}") -expect-text $(shell_quote "$expected") -expect-local-replica-id $(shell_quote "$local_replica_id") -expect-peer-replica-id $(shell_quote "$peer_replica_id")"
   local environment=${DTLS_REMOTE_BROWSER_ENV:-"XDG_RUNTIME_DIR=/run/user/$remote_uid WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$remote_uid/bus"}
   local browser_command="env $environment $arguments >$(shell_quote "$stage_root/stdout.json") 2>$(shell_quote "$stage_root/stderr.log"); status=\$?; printf '%s\\n' \"\$status\" >$(shell_quote "$stage_root/status")"
   remote_eval "mkdir -p $(shell_quote "$stage_root"); setsid bash -lc $(shell_quote "$browser_command") </dev/null >/dev/null 2>&1 & echo \$! >$(shell_quote "$stage_root/pid")"
@@ -137,6 +140,68 @@ wait_for_remote_browser() {
   echo "cdint recovery browser timed out" >&2; return 1
 }
 copy_remote_stage() { mkdir -p "$artifact_root/$1"; scp -rq "$DTLS_REMOTE_SSH:$remote_artifacts/$1/." "$artifact_root/$1"; }
+read_local_replica_id() {
+  jq -er '.local_replica_cid | select(startswith("local replica: ")) | ltrimstr("local replica: ") | select(length > 0 and . != "-")' "$artifact_root/$1/browser.json"
+}
+publish_recovery_awareness() {
+  local stage=$1
+  local replica_id=$2
+  local awareness_url="http://127.0.0.1:$local_http_port/api/local/documents/$document_id/awareness"
+  local observation="$artifact_root/$stage-framework-awareness.json"
+  # Intent: The synchronous Framework browser invocations have exited before
+  # the runner takes over their participant. Publish only one observation at
+  # a time through the normal relay, using a replica ID they actually rendered.
+  # Source: DI-hubis.
+  if ! jq -nc --arg participant "$framework_participant" --arg name "$framework_name" \
+      --arg color "$framework_color" --arg replica "$replica_id" \
+      '{participant_id:$participant,display_name:$name,color:$color,embodiment:"browser",replica_cid:$replica}' |
+      curl -fsS --max-time 5 -H 'Content-Type: application/json' --data-binary @- "$awareness_url" >/dev/null ||
+      ! curl -fsS --max-time 5 "$awareness_url" >"$observation"; then
+    echo "fixture setup: could not publish or read Framework awareness for $stage" >&2
+    return 1
+  fi
+  if ! jq -er --arg participant "$framework_participant" --arg replica "$replica_id" \
+      '.awareness[] | select(.participant_id == $participant and .replica_cid == $replica) | .message_cid | select(type == "string" and length > 0)' "$observation"; then
+    echo "fixture setup: Framework did not retain the controlled observation for $stage" >&2
+    return 1
+  fi
+}
+wait_for_recovery_awareness() {
+  local stage=$1
+  local replica_id=$2
+  local message_cid=$3
+  local observation="$artifact_root/$stage-cdint-awareness-before.json"
+  for _ in $(seq 1 45); do
+    if remote_eval "curl -fsS --max-time 5 http://127.0.0.1:$remote_http_port/api/local/documents/$(shell_quote "$document_id")/awareness" >"$observation" &&
+        jq -e --arg participant "$framework_participant" --arg replica "$replica_id" --arg message "$message_cid" \
+          'any(.awareness[]; .participant_id == $participant and .replica_cid == $replica and .message_cid == $message)' "$observation" >/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "fixture setup: cdint did not observe Framework replica $replica_id with awareness message $message_cid for $stage" >&2
+  return 1
+}
+assert_recovery_replica_pair() {
+  local stage=$1
+  local local_replica_id=$2
+  local peer_replica_id=$3
+  local message_cid=$4
+  local observation="$artifact_root/$stage-cdint-awareness-after.json"
+  # Intent: Confirm the browser captured the intended pair and the same signed
+  # observation survived capture before judging the status. Source: DI-hubis.
+  if ! jq -e --arg local "local replica: $local_replica_id" --arg peer "peer observed replica: $peer_replica_id" \
+      '.local_replica_cid == $local and .peer_replica_cid == $peer' "$artifact_root/$stage/browser.json" >/dev/null; then
+    echo "fixture setup: $stage did not capture local replica $local_replica_id and peer replica $peer_replica_id" >&2
+    return 1
+  fi
+  if ! remote_eval "curl -fsS --max-time 5 http://127.0.0.1:$remote_http_port/api/local/documents/$(shell_quote "$document_id")/awareness" >"$observation" ||
+      ! jq -e --arg participant "$framework_participant" --arg replica "$peer_replica_id" --arg message "$message_cid" \
+        'any(.awareness[]; .participant_id == $participant and .replica_cid == $replica and .message_cid == $message)' "$observation" >/dev/null; then
+    echo "fixture setup: the controlled awareness observation did not survive $stage capture" >&2
+    return 1
+  fi
+}
 assert_equal() { if [ "$2" != "$3" ]; then echo "$1 mismatch: got $2, want $3" >&2; return 1; fi; }
 decode_raw_url_invitation() {
   local invitation=$1
@@ -217,12 +282,24 @@ fi
 
 start_remote_relay
 wait_for_remote_node
-start_remote_browser "cdint-after-restart" "$during_restart_text"
+if ! stale_replica_id=$(read_local_replica_id "framework-before-restart") ||
+    ! current_replica_id=$(read_local_replica_id "framework-during-restart") ||
+    [ "$stale_replica_id" = "$current_replica_id" ]; then
+  echo "fixture setup: the Framework captures did not establish distinct older and current replica IDs" >&2
+  exit 1
+fi
+stale_message_cid=$(publish_recovery_awareness "cdint-after-restart" "$stale_replica_id")
+wait_for_recovery_awareness "cdint-after-restart" "$stale_replica_id" "$stale_message_cid"
+start_remote_browser "cdint-after-restart" "$during_restart_text" "$current_replica_id" "$stale_replica_id"
 wait_for_remote_browser "cdint-after-restart"
 copy_remote_stage "cdint-after-restart"
-start_remote_browser "cdint-after-browser-refresh" "$during_restart_text"
+assert_recovery_replica_pair "cdint-after-restart" "$current_replica_id" "$stale_replica_id" "$stale_message_cid"
+current_message_cid=$(publish_recovery_awareness "cdint-after-browser-refresh" "$current_replica_id")
+wait_for_recovery_awareness "cdint-after-browser-refresh" "$current_replica_id" "$current_message_cid"
+start_remote_browser "cdint-after-browser-refresh" "$during_restart_text" "$current_replica_id" "$current_replica_id"
 wait_for_remote_browser "cdint-after-browser-refresh"
 copy_remote_stage "cdint-after-browser-refresh"
+assert_recovery_replica_pair "cdint-after-browser-refresh" "$current_replica_id" "$current_replica_id" "$current_message_cid"
 
 curl -fsS "http://127.0.0.1:$local_http_port/api/local/documents/$document_id/state" >"$artifact_root/framework-node-state.json"
 remote_eval "curl -fsS http://127.0.0.1:$remote_http_port/api/local/documents/$(shell_quote "$document_id")/state" >"$artifact_root/cdint-node-state.json"
@@ -233,13 +310,13 @@ assert_equal "Recovered persisted replica" "$(jq -er '.replica_base64' "$artifac
 assert_equal "Framework deduplicated message count" "$(jq -er '.message_count' "$artifact_root/framework-node-state.json")" "2"
 assert_equal "cdint deduplicated message count" "$(jq -er '.message_count' "$artifact_root/cdint-node-state.json")" "2"
 if ! jq -e '.convergence_text == "not converged" and (.convergence_class | contains("status-error")) and (.status_class | contains("status-error"))' "$artifact_root/cdint-after-restart/browser.json" >/dev/null; then
-  echo "Restarted browser did not visibly report the stale peer replica as not converged" >&2
+  echo "UI failure: restarted browser did not visibly report the established stale peer replica as not converged" >&2
   exit 1
 fi
 if ! jq -e '.convergence_text == "converged with 1 peer" and (.convergence_class | contains("status-ready")) and (.status_class | contains("status-ready"))' "$artifact_root/cdint-after-browser-refresh/browser.json" >/dev/null; then
-  echo "Refreshed browser did not visibly clear the convergence warning" >&2
+  echo "UI failure: refreshed browser did not visibly clear the convergence warning with matching replicas" >&2
   exit 1
 fi
 
-echo "two-host direct-DTLS loss, restart, and browser-refresh recovery proof passed"
+echo "two-host network recovery plus controlled stale-to-matching awareness/UI verification passed"
 echo "artifacts: $artifact_root"

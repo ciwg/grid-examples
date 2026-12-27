@@ -18,6 +18,7 @@ export class RelayAwarenessClient {
     this.heartbeatTimer = null;
     this.socket = null;
     this.transport = "polling";
+    this.transportOperation = 0;
     this.capabilities = options.capabilities || {};
   }
 
@@ -32,8 +33,21 @@ export class RelayAwarenessClient {
     this.listeners.get(event)?.delete(callback);
   }
 
-  emit(event, value) {
-    this.listeners.get(event)?.forEach((callback) => callback(value));
+  emit(event, value, details) {
+    this.listeners.get(event)?.forEach((callback) => callback(value, details));
+  }
+
+  async observeTransport(direction, perform) {
+    // Intent: Order errors and confirmations by operation start so a late
+    // success cannot clear a more recent failure. Source: DI-jofol.
+    const operation = ++this.transportOperation;
+    try {
+      if (await perform()) {
+        this.emit("transport-recovered", { direction, operation });
+      }
+    } catch (error) {
+      this.emit("error", error, { direction, operation });
+    }
   }
 
   getStates() {
@@ -66,9 +80,7 @@ export class RelayAwarenessClient {
     await this.broadcast();
     await this.poll();
     this.startHeartbeat();
-    this.pollTimer = window.setInterval(() => {
-      this.poll().catch((error) => this.emit("error", error));
-    }, 350);
+    this.pollTimer = window.setInterval(() => this.observeTransport("receive", () => this.poll()), 350);
   }
 
   disconnect() {
@@ -116,8 +128,11 @@ export class RelayAwarenessClient {
         });
       });
       socket.addEventListener("message", (event) => {
+        if (this.socket !== socket) {
+          return;
+        }
         try {
-          this.handleSocketMessage(event.data);
+          this.handleSocketMessage(event.data, settled);
           if (!settled) {
             settled = true;
             resolve();
@@ -128,20 +143,24 @@ export class RelayAwarenessClient {
             reject(error);
             return;
           }
-          this.emit("error", error);
         }
       });
       socket.addEventListener("error", () => {
+        if (this.socket !== socket) {
+          return;
+        }
         const error = new Error("awareness websocket failed");
         if (!settled) {
           settled = true;
           reject(error);
           return;
         }
-        this.emit("error", error);
+        this.emit("error", error, { direction: "receive", operation: ++this.transportOperation });
       });
       socket.addEventListener("close", () => {
-        this.socket = null;
+        if (this.socket === socket) {
+          this.socket = null;
+        }
       });
     });
     this.startHeartbeat();
@@ -153,17 +172,34 @@ export class RelayAwarenessClient {
     const socket = live.channel;
     this.socket = socket;
     const ready = new Promise((resolve, reject) => {
+      let settled = false;
       socket.addEventListener("message", (event) => {
+        if (this.socket !== socket) {
+          return;
+        }
         try {
-          this.handleSocketMessage(event.data);
+          this.handleSocketMessage(event.data, settled);
+          settled = true;
           resolve();
         } catch (error) {
           reject(error);
         }
       });
-      socket.addEventListener("error", () => reject(new Error("awareness webrtc channel failed")));
+      socket.addEventListener("error", () => {
+        if (this.socket !== socket) {
+          return;
+        }
+        const error = new Error("awareness webrtc channel failed");
+        if (!settled) {
+          reject(error);
+          return;
+        }
+        this.emit("error", error, { direction: "receive", operation: ++this.transportOperation });
+      });
       socket.addEventListener("close", () => {
-        this.socket = null;
+        if (this.socket === socket) {
+          this.socket = null;
+        }
       });
     });
     await live.ready;
@@ -200,6 +236,7 @@ export class RelayAwarenessClient {
       });
     }
     this.emit("change");
+    return payload.document_id === this.documentID && Array.isArray(payload.awareness);
   }
 
   async broadcast() {
@@ -246,6 +283,7 @@ export class RelayAwarenessClient {
       // DI-rabod
       throw new Error(`awareness POST failed: ${response.status}`);
     }
+    return true;
   }
 
   startHeartbeat() {
@@ -255,14 +293,12 @@ export class RelayAwarenessClient {
     // Intent: Refresh active browser presence periodically so current
     // collaborators remain visible while abandoned sessions age out quickly.
     // Source: DI-gafit
-    this.heartbeatTimer = window.setInterval(() => {
-      this.broadcast().catch((error) => this.emit("error", error));
-    }, 5000);
+    this.heartbeatTimer = window.setInterval(() => this.observeTransport("send", () => this.broadcast()), 5000);
   }
 
   updateSelection(anchor, head) {
     this.selection = { anchor, head };
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
 
@@ -272,19 +308,19 @@ export class RelayAwarenessClient {
 
   setTyping(typing) {
     this.typing = typing;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
 
   setName(name) {
     this.user.name = name;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
 
   setColor(color) {
     this.user.color = color;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
 
@@ -293,35 +329,49 @@ export class RelayAwarenessClient {
       return;
     }
     this.replicaCID = replicaCID;
-    this.broadcast().catch((error) => this.emit("error", error));
+    void this.observeTransport("send", () => this.broadcast());
     this.emit("change");
   }
 
-  handleSocketMessage(raw) {
-    const payload = JSON.parse(raw);
-    if (payload.type === "awareness-state") {
-      this.remoteStates.clear();
-      for (const peer of payload.awareness || []) {
-        this.remoteStates.set(peer.participant_id, {
-          user: {
-            name: peer.display_name || peer.author,
-            color: peer.color || "#999999",
-          },
-          selection: {
-            anchor: peer.cursor || 0,
-            head: peer.head || peer.cursor || 0,
-          },
-          typing: Boolean(peer.typing),
-          lastSeenAt: peer.last_seen_at || null,
-          embodiment: peer.embodiment || "",
-          replicaCID: peer.replica_cid || "",
-        });
+  handleSocketMessage(raw, established) {
+    const operation = ++this.transportOperation;
+    let direction = "receive";
+    try {
+      const payload = JSON.parse(raw);
+      if (payload.type === "error") {
+        direction = "send";
+        throw new Error(payload.message || "awareness websocket error");
       }
-      this.emit("change");
-      return;
-    }
-    if (payload.type === "error") {
-      throw new Error(payload.message || "awareness websocket error");
+      if (payload.type === "awareness-state") {
+        this.remoteStates.clear();
+        for (const peer of payload.awareness || []) {
+          this.remoteStates.set(peer.participant_id, {
+            user: {
+              name: peer.display_name || peer.author,
+              color: peer.color || "#999999",
+            },
+            selection: {
+              anchor: peer.cursor || 0,
+              head: peer.head || peer.cursor || 0,
+            },
+            typing: Boolean(peer.typing),
+            lastSeenAt: peer.last_seen_at || null,
+            embodiment: peer.embodiment || "",
+            replicaCID: peer.replica_cid || "",
+          });
+        }
+        this.emit("change");
+        // Intent: A peer snapshot confirms receive health only. Queuing a
+        // socket send never confirms that the relay accepted it. Source: DI-jofol.
+        if (established && payload.document_id === this.documentID && Array.isArray(payload.awareness)) {
+          this.emit("transport-recovered", { direction, operation });
+        }
+      }
+    } catch (error) {
+      if (!established) {
+        throw error;
+      }
+      this.emit("error", error, { direction, operation });
     }
   }
 }

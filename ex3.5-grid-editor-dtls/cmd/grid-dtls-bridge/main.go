@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -24,21 +25,23 @@ import (
 )
 
 type browserProofConfig struct {
-	URL               string
-	DocumentID        string
-	ParticipantID     string
-	DisplayName       string
-	Color             string
-	SetText           string
-	ExpectText        string
-	ExpectPeerName    string
-	ExpectPeerColor   string
-	RequirePeerCursor bool
-	RequireConverged  bool
-	ArtifactDirectory string
-	ReadyFile         string
-	OzonePlatform     string
-	Timeout           time.Duration
+	URL                  string
+	DocumentID           string
+	ParticipantID        string
+	DisplayName          string
+	Color                string
+	SetText              string
+	ExpectText           string
+	ExpectPeerName       string
+	ExpectPeerColor      string
+	ExpectLocalReplicaID string
+	ExpectPeerReplicaID  string
+	RequirePeerCursor    bool
+	RequireConverged     bool
+	ArtifactDirectory    string
+	ReadyFile            string
+	OzonePlatform        string
+	Timeout              time.Duration
 }
 
 type browserProofSnapshot struct {
@@ -81,6 +84,8 @@ func main() {
 	flag.StringVar(&config.ExpectText, "expect-text", "", "require exact rendered CodeMirror text")
 	flag.StringVar(&config.ExpectPeerName, "expect-peer-name", "", "require this visible remote peer name")
 	flag.StringVar(&config.ExpectPeerColor, "expect-peer-color", "", "require this visible remote peer color")
+	flag.StringVar(&config.ExpectLocalReplicaID, "expect-local-replica-id", "", "require this visible local replica identifier")
+	flag.StringVar(&config.ExpectPeerReplicaID, "expect-peer-replica-id", "", "require this visible peer-observed replica identifier")
 	flag.BoolVar(&config.RequirePeerCursor, "require-peer-cursor", false, "require a rendered remote cursor")
 	flag.BoolVar(&config.RequireConverged, "require-converged", false, "require visible peer-observed replica convergence")
 	flag.StringVar(&config.ArtifactDirectory, "artifacts", "", "directory for a proof PNG and JSON output")
@@ -109,6 +114,9 @@ func (config browserProofConfig) validate() error {
 	}
 	if config.Timeout <= 0 {
 		return fmt.Errorf("-timeout-seconds must be positive")
+	}
+	if (config.ExpectLocalReplicaID == "") != (config.ExpectPeerReplicaID == "") {
+		return fmt.Errorf("-expect-local-replica-id and -expect-peer-replica-id must be supplied together")
 	}
 	if config.OzonePlatform != "" && config.OzonePlatform != "wayland" && config.OzonePlatform != "x11" {
 		return fmt.Errorf("-ozone-platform must be wayland or x11")
@@ -197,13 +205,22 @@ func runBrowserProof(config browserProofConfig) error {
 			return err
 		}
 	}
+	readyExpression := browserReadyExpression()
+	if config.ExpectLocalReplicaID != "" {
+		// Intent: Observe transport and replica identity independently of the
+		// red or green status the recovery runner asserts. Source: DI-hubis.
+		readyExpression = browserTransportReadyExpression()
+	}
 	if err := chromedp.Run(proofContext,
 		// Intent: chromedp Poll otherwise has an independent 30-second default
 		// that can preempt this command's configured two-host proof deadline.
 		// Keep the full transport readiness condition bounded by the explicit
 		// caller deadline. Source: DI-pirov.
-		chromedp.Poll(browserReadyExpression(), nil, chromedp.WithPollingInterval(50*time.Millisecond), chromedp.WithPollingTimeout(config.Timeout)),
+		chromedp.Poll(readyExpression, nil, chromedp.WithPollingInterval(50*time.Millisecond), chromedp.WithPollingTimeout(config.Timeout)),
 	); err != nil {
+		if config.ExpectLocalReplicaID != "" {
+			return fmt.Errorf("fixture setup: wait for visible browser transport: %w", err)
+		}
 		return fmt.Errorf("wait for visible browser transport: %w", err)
 	}
 	if err := appendProofEvent(config.ArtifactDirectory, "transport-ready"); err != nil {
@@ -221,11 +238,25 @@ func runBrowserProof(config browserProofConfig) error {
 	if wantedText == "" && config.SetText != "" {
 		wantedText = config.SetText
 	}
-	conditionErr := chromedp.Run(proofContext, chromedp.Poll(proofSatisfiedExpression(config, wantedText), nil, chromedp.WithPollingInterval(75*time.Millisecond), chromedp.WithPollingTimeout(config.Timeout)))
+	condition := proofSatisfiedExpression(config, wantedText)
+	if config.ExpectLocalReplicaID != "" {
+		condition = "(" + condition + ") && (" + replicaPairExpression(config) + ")"
+	}
+	conditionErr := chromedp.Run(proofContext, chromedp.Poll(condition, nil, chromedp.WithPollingInterval(75*time.Millisecond), chromedp.WithPollingTimeout(config.Timeout)))
 	// Intent: A failed visible acceptance condition must still leave a DOM and
 	// screenshot behind. Otherwise a timeout could hide the very UI mismatch
 	// the two-host proof is required to expose. Source: DI-pirov.
 	captureErr := captureBrowserEvidence(browserContext, config)
+	if config.ExpectLocalReplicaID != "" {
+		snapshot, err := readBrowserSnapshot(filepath.Join(config.ArtifactDirectory, "browser.json"))
+		if err != nil {
+			return fmt.Errorf("fixture setup: capture expected replica pair: %w", errors.Join(conditionErr, captureErr, err))
+		}
+		if !snapshot.matchesReplicaPair(config) {
+			return fmt.Errorf("fixture setup: expected local replica %q and peer replica %q, captured %q and %q",
+				config.ExpectLocalReplicaID, config.ExpectPeerReplicaID, snapshot.LocalReplicaCID, snapshot.PeerReplicaCID)
+		}
+	}
 	if conditionErr != nil {
 		if captureErr != nil {
 			return fmt.Errorf("wait for visible proof conditions: %w; capture failure evidence: %v", conditionErr, captureErr)
@@ -363,15 +394,31 @@ func (config browserProofConfig) preferenceInjection() (string, error) {
 }
 
 func browserReadyExpression() string {
+	return "(" + browserTransportReadyExpression() + `) && document.querySelector("#status")?.classList.contains("status-ready")`
+}
+
+func browserTransportReadyExpression() string {
 	return `(() => {
   const transport = document.querySelector("#transport-mode")?.textContent || "";
   return document.querySelector("#editor .cm-content") !== null &&
-    document.querySelector("#status")?.classList.contains("status-ready") &&
     window.__gridDTLSProofChannels?.sync === "open" &&
     window.__gridDTLSProofChannels?.awareness === "open" &&
     transport.includes("browser sync: webrtc") &&
     transport.includes("awareness: webrtc");
 })()`
+}
+
+func replicaPairExpression(config browserProofConfig) string {
+	local, _ := json.Marshal("local replica: " + config.ExpectLocalReplicaID)
+	peer, _ := json.Marshal("peer observed replica: " + config.ExpectPeerReplicaID)
+	return `document.querySelector("#content-cid")?.textContent === ` + string(local) +
+		` && document.querySelector("#peer-replica")?.textContent === ` + string(peer)
+}
+
+func (snapshot browserProofSnapshot) matchesReplicaPair(config browserProofConfig) bool {
+	return config.ExpectLocalReplicaID != "" && config.ExpectPeerReplicaID != "" &&
+		snapshot.LocalReplicaCID == "local replica: "+config.ExpectLocalReplicaID &&
+		snapshot.PeerReplicaCID == "peer observed replica: "+config.ExpectPeerReplicaID
 }
 
 func replaceEditorExpression(text string) string {

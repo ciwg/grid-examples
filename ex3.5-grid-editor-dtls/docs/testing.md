@@ -378,10 +378,34 @@ then stops cdint's relay while Framework writes again. Before restart, it
 captures and asserts a persisted delivery ledger with a failed retry and a
 pending envelope. After restart, it requires equal text and replica bytes,
 exactly two durable document messages at each node (deduplication after the
-injected duplicate), and two
-fresh headed cdint browser sessions that render the restarted text. This does
-not establish arbitrary NAT traversal or public-Internet reachability; it
-proves the documented two-host/Tailscale deployment path. Source: `DI-pirov`.
+injected duplicate), and two fresh headed cdint browser sessions that render
+the restarted text. Before each browser capture, the fixture publishes a
+controlled Framework awareness observation using the older, then the current,
+replica ID captured in Framework's browser. It verifies the exact observation
+and expected IDs before judging each capture. Both status indicators must
+show red for the stale pair and green for the matching pair. The proof covers
+network recovery and the UI's response to those controlled observations on
+the documented two-host/Tailscale path. Natural restart timing, arbitrary NAT
+traversal, and public-Internet reachability are outside its coverage.
+Sources: `DI-pirov`, `DI-hubis`, and `DI-donoh`.
+
+Run the awareness transport tests and the two local Chrome status regressions
+after changing awareness or status behavior:
+
+```bash
+node --test web/src/relay-awareness.test.mjs web/src/editor-status.test.mjs
+make web-build
+go test ./service -run '^TestHeadlessBrowserUpdatesStatusWhenPeerReplicaChanges$' -count=1 -v -timeout=90s
+go test ./service -run '^TestHeadlessBrowserClearsAwarenessErrorAfterConfirmedRecovery$' -count=1 -v -timeout=90s
+```
+
+The first Chrome regression verifies both indicators through matching, stale,
+and matching replica observations, including while periodic state responses
+are held. The second verifies that an older successful awareness read cannot
+clear a newer receive failure, that a newer successful read clears only
+receive, and that an accepted awareness POST clears the outstanding send
+failure. Local selection and timer rerenders leave the transport errors
+latched. Sources: `DI-nison`, `DI-donoh`, and `DI-jofol`.
 
 ## Test layers and their claims
 
