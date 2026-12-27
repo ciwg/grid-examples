@@ -184,6 +184,15 @@ func DTLSListen(endpoint string, identity DTLSIdentity) (net.Listener, error) {
 
 // DTLSDial opens one direct, fingerprint-pinned DTLS session to a known peer.
 func DTLSDial(endpoint string, identity DTLSIdentity, peerCertificateDER []byte, peerFingerprint string) (*dtls.Conn, error) {
+	return dtlsDialContext(context.Background(), endpoint, identity, peerCertificateDER, peerFingerprint)
+}
+
+// Intent: Keep the handshake ceiling while allowing a stopping peer worker
+// to terminate its own in-flight dial. Source: DI-bulur.
+func dtlsDialContext(ctx context.Context, endpoint string, identity DTLSIdentity, peerCertificateDER []byte, peerFingerprint string) (*dtls.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	address, err := net.ResolveUDPAddr("udp", endpoint)
 	if err != nil {
 		return nil, fmt.Errorf("resolve dtls peer endpoint: %w", err)
@@ -203,7 +212,7 @@ func DTLSDial(endpoint string, identity DTLSIdentity, peerCertificateDER []byte,
 		}
 		return nil, fmt.Errorf("dial dtls peer: %w", err)
 	}
-	handshakeContext, cancel := context.WithTimeout(context.Background(), dtlsHandshakeTimeout)
+	handshakeContext, cancel := context.WithTimeout(ctx, dtlsHandshakeTimeout)
 	defer cancel()
 	if err := connection.HandshakeContext(handshakeContext); err != nil {
 		if closeErr := connection.Close(); closeErr != nil {

@@ -3,13 +3,17 @@ package transport
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"sync"
+	"time"
 )
 
 const maxDTLSMessageBytes = 1 << 20
+const dtlsExchangeTimeout = 5 * time.Second
 
 // DTLSMessageHandler consumes one complete direct-peer message and returns a
 // receipt. Intent: Make direct document delivery observable and acknowledgeable
@@ -18,46 +22,120 @@ const maxDTLSMessageBytes = 1 << 20
 type DTLSMessageHandler func([]byte) ([]byte, error)
 
 // DTLSServe accepts direct peer sessions until the context is cancelled.
+// Intent: Return after listener and accepted-session shutdown so the peer can
+// verify socket release before rebinding. Source: DI-bulur.
 func DTLSServe(ctx context.Context, listener net.Listener, handler DTLSMessageHandler) error {
+	serveContext, cancel := context.WithCancel(ctx)
+	var listenerErr error
+	listenerClosed := make(chan struct{})
+	context.AfterFunc(serveContext, func() {
+		listenerErr = listener.Close()
+		close(listenerClosed)
+	})
+	var sessions sync.WaitGroup
+	var closeMu sync.Mutex
+	var closeErr error
+	var acceptErr error
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			default:
-				return fmt.Errorf("accept dtls peer: %w", err)
+			if serveContext.Err() == nil {
+				acceptErr = fmt.Errorf("accept dtls peer: %w", err)
 			}
+			break
 		}
 		log.Printf("grid dtls peer accepted connection from %s", connection.RemoteAddr())
-		go handleDTLSConnection(connection, handler)
+		sessions.Add(1)
+		go func() {
+			defer sessions.Done()
+			if err := serveDTLSSession(serveContext, listenerClosed, connection, handler); err != nil {
+				if serveContext.Err() == nil {
+					log.Printf("grid dtls peer close session: %v", err)
+					return
+				}
+				closeMu.Lock()
+				closeErr = errors.Join(closeErr, err)
+				closeMu.Unlock()
+			}
+		}()
 	}
+	cancel()
+	<-listenerClosed
+	sessions.Wait()
+	return errors.Join(acceptErr, listenerErr, closeErr)
+}
+
+func serveDTLSSession(ctx context.Context, listenerClosed <-chan struct{}, connection net.Conn, handler DTLSMessageHandler) error {
+	// Intent: The pinned listener can retain its UDP socket while accepted
+	// sessions live. On shutdown, close admission first so the final session
+	// close waits for underlying socket release. Source: DI-bulur.
+	var closeOnce sync.Once
+	var closeErr error
+	closeConnection := func() {
+		closeOnce.Do(func() { closeErr = connection.Close() })
+	}
+	stop := context.AfterFunc(ctx, func() {
+		<-listenerClosed
+		closeConnection()
+	})
+	if ctx.Err() == nil {
+		handleDTLSConnection(connection, handler)
+	}
+	if !stop() || ctx.Err() != nil {
+		<-listenerClosed
+	}
+	closeConnection()
+	return closeErr
 }
 
 // DTLSSend delivers one framed message to a known direct peer and returns the
 // peer's receipt. Callers retain the message for bounded retry on failure.
 func DTLSSend(endpoint string, identity DTLSIdentity, peerCertificateDER []byte, peerFingerprint string, payload []byte) ([]byte, error) {
-	connection, err := DTLSDial(endpoint, identity, peerCertificateDER, peerFingerprint)
+	return DTLSSendContext(context.Background(), endpoint, identity, peerCertificateDER, peerFingerprint, payload)
+}
+
+// DTLSSendContext delivers one framed message and reads its complete receipt.
+// Intent: Bound the entire post-handshake exchange so a stalled write or
+// receipt cannot hold the serial delivery worker indefinitely. Source: DI-bulur.
+func DTLSSendContext(ctx context.Context, endpoint string, identity DTLSIdentity, peerCertificateDER []byte, peerFingerprint string, payload []byte) ([]byte, error) {
+	connection, err := dtlsDialContext(ctx, endpoint, identity, peerCertificateDER, peerFingerprint)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		_ = connection.Close()
+		if err := connection.Close(); err != nil {
+			log.Printf("grid dtls peer close exchange: %v", err)
+		}
 	}()
+	return exchangeDTLSFrames(ctx, connection, payload)
+}
+
+// Intent: Apply one deadline to the frame write and the complete receipt
+// read on the established connection. Source: DI-bulur.
+func exchangeDTLSFrames(ctx context.Context, connection net.Conn, payload []byte) ([]byte, error) {
+	exchangeContext, cancel := context.WithTimeout(ctx, dtlsExchangeTimeout)
+	defer cancel()
+	deadline, _ := exchangeContext.Deadline()
+	if err := connection.SetDeadline(deadline); err != nil {
+		return nil, fmt.Errorf("set direct peer exchange deadline: %w", err)
+	}
+	stop := context.AfterFunc(exchangeContext, func() {
+		if err := connection.SetDeadline(time.Now()); err != nil {
+			log.Printf("grid dtls peer interrupt exchange: %v", err)
+		}
+	})
+	defer stop()
 	if err := writeDTLSFrame(connection, payload); err != nil {
-		return nil, fmt.Errorf("write direct peer message: %w", err)
+		return nil, fmt.Errorf("write direct peer message: %w", errors.Join(exchangeContext.Err(), err))
 	}
 	receipt, err := readDTLSFrame(connection)
 	if err != nil {
-		return nil, fmt.Errorf("read direct peer receipt: %w", err)
+		return nil, fmt.Errorf("read direct peer receipt: %w", errors.Join(exchangeContext.Err(), err))
 	}
 	return receipt, nil
 }
 
 func handleDTLSConnection(connection net.Conn, handler DTLSMessageHandler) {
-	defer func() {
-		_ = connection.Close()
-	}()
 	payload, err := readDTLSFrame(connection)
 	if err != nil {
 		log.Printf("grid dtls peer receive frame: %v", err)

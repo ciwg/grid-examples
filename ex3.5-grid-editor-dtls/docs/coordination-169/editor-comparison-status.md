@@ -156,4 +156,184 @@ The initial `go test ./...` run failed in direct-DTLS checks. A full rerun with 
 
 The initial run also reported a UDP bind failure in `TestDirectDTLSRetriesAfterLossAndReceiverRestart` and `send: read direct peer receipt: EOF` in `TestDTLSSendReturnsPeerReceipt`. Only the receipt EOF reproduced on the unchanged baseline `3633a67`. The isolated baseline rerun of the direct-DTLS import test passed. The baseline did not establish the cause or prior status of the other failures or the full-suite timeout.
 
-Next: Review the pushed local-relay delivery under 26-09 TODO 167. Track broader direct-DTLS qualification separately.
+The coordinator reviewed commit `6342197` and closed the approved local-relay checkpoint. The preceding baseline statement describes evidence available at that checkpoint.
+
+## December 26 direct-DTLS investigation
+
+Compared the pushed implementation `6342197d61a278b706caa510beb9ee30f9349977` and baseline `3633a67` without changing either revision. Direct-DTLS qualification remains open under [DR-rubaj](../../../DR/DR-rubaj-ex3-5-dtls-acceptance-proof-gap.md), TODO ditaz.2/ditaz.3. This investigation covers the local direct-peer fixtures with fictional content. The DI-mafan checkpoint is separate.
+
+### Reproduction
+
+Both copies came from Git archives, with matching installed browser and sidecar dependencies, Go 1.24.13, Node 22.22.1, Chrome 158.0.8127.36, and Neovim 0.9.5. Tests used fresh relay state, isolated Chrome profiles and XDG directories, and OS-assigned loopback endpoints. The compared mixed-editor fixtures drive the Node sidecar used by Neovim. The private workspace was `/tmp/jj169b-dtls.Lw7POFgw`. The initial layout put full test names in `TMPDIR`; Chrome rejected its overlong Unix singleton socket. Those browser runs and the initial full suites using that layout were excluded. A short shared `TMPDIR` within the private root resolved the startup error. The corrected command ran one individual fixture at a time, alternating revisions, then one full suite per revision. The fast UDP repeat ran in separate processes during the investigation.
+
+```sh
+# From the Ex3.5 checkout. ROOT is an approved private workspace.
+git -C .. archive "$REVISION" ex3.5-grid-editor-dtls |
+  tar -xf - --strip-components=1 -C "$ROOT/$SLOT"
+# Link the same checkout's web/node_modules and
+# cmd/grid-nvim-sidecar/node_modules into both archives.
+# From "$ROOT/$SLOT", with test-specific XDG directories inside ROOT.
+env -u GRID_EDITOR_RECONNECT_PROOF TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" \
+  go test ./service -run "^$TEST$" -count=1 -v -timeout=40s
+env -u GRID_EDITOR_RECONNECT_PROOF TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" \
+  go test ./... -run . -count=1 -v -timeout=90s
+# For the three individually run non-Chrome cases, use -timeout=45s
+# and use ./transport for TestDTLSSendReturnsPeerReceipt.
+# From each archive, build once for the independent UDP restart repeats.
+TMPDIR="$ROOT/t2" GOCACHE="$ROOT/cache" \
+  go test -c -o "$ROOT/bin/$SLOT.service.test" ./service
+# From "$ROOT/$SLOT/service", repeat 12 times as fresh processes.
+TMPDIR="$ROOT/t2" "$ROOT/bin/$SLOT.service.test" \
+  -test.run '^TestDirectDTLSRetriesAfterLossAndReceiverRestart$' \
+  -test.count=1 -test.timeout=12s -test.v
+```
+
+### Individual outcomes
+
+Counts below are the exact observed and expected accepted sync records. Each failure exited 1.
+
+| Test | Baseline `3633a67` | Implementation `6342197` |
+| --- | --- | --- |
+| `TestDTLSSendReturnsPeerReceipt` | `send: read direct peer receipt: EOF` (0.02s) | Same EOF (0.01s) |
+| `TestDirectDTLSRetriesAfterLossAndReceiverRestart` | Passed (0.29s) | Passed (0.55s) |
+| `TestHeadlessBrowserOpensImportedDocumentAfterDirectDTLSDelivery` | 1 of 2 (20.04s) | 1 of 2 (20.08s) |
+| `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` | 1 of 2 on the return leg (18.77s) | 0 of 1 on the outbound leg (15.84s) |
+| `TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS` | 0 of 1 on the outbound leg (15.36s) | 1 of 2 on the return leg (25.41s) |
+| `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` | Replacement bind to `127.0.0.1:40388` returned `address already in use` (30.74s) | 0 of 1 at the first receiver catch-up (24.33s) |
+| `TestNeovimSidecarOpensImportedDocumentAfterDirectDTLSDelivery` | Passed (0.66s) | Passed (0.51s) |
+| `TestHeadlessBrowserLateJoinRendersSharedText` | Passed (5.81s) | Passed (7.31s) |
+
+In 12 fresh UDP restart processes per commit, the baseline had 10 replacement bind failures and 2 passes. The implementation had 9 replacement bind failures, 1 initial `timed out waiting for 1 synchronized messages`, and 2 passes. An additional six attempts per commit wrapped the same binary command in `strace -f -qq -tt -e trace=socket,bind,getsockname,close -o TRACE`. All 12 traced attempts passed. The failing syscall ordering was not captured under tracing.
+
+### Full-suite and deadline outcomes
+
+Both corrected full suites exited 1. The baseline reported import 1 of 2, browser-to-browser 0 of 1, browser/Neovim 0 of 1, and browser/loss/restart 0 of 1. It hit the 90-second service timeout at 90.060s while the late-join test was 3 seconds into a Chrome readiness poll. Its transport package passed in 0.060s.
+
+The implementation reported import 1 of 2, browser-to-browser 1 of 2, and browser/Neovim 0 of 1. It hit the same service timeout at 90.136s while the browser/loss/restart test was 13 seconds in, during the browser helper's fixed 500 ms wait before capture. Its transport package failed with the receipt EOF. Both hard timeouts arrived during active test steps after earlier slow failures had consumed most of the package budget. Late join passing individually on both commits separates that fixture from the package timeout.
+
+These runs separately reproduce missing records, the UDP restart bind class, and the package-wide timeout on the baseline. The earlier `chrome direct-DTLS browser session: context deadline exceeded` was not reproduced by the corrected individual mixed-editor runs or full suites. Those mixed-editor tests reached the accepted-feed wait instead. The 5-second inter-relay handshake deadline seen in the restart/loss fixture is a separate observation from the earlier 20-second browser action deadline.
+
+### Diagnosis and smallest proposed changes
+
+- **Missing records:** A read-only diagnostic reran the import fixture with `"$ROOT/bin/$SLOT.service.test" -test.run '^TestHeadlessBrowserOpensImportedDocumentAfterDirectDTLSDelivery$' -test.count=1 -test.v -test.timeout=13s`. It sampled accepted log offsets and peer ledger metadata every 150 ms. On both revisions the diagnostic exited 2 at the intentional timeout while waiting for the second record in node A. Node B had accepted document offsets 0 and 12 at its last sample. Node A had only its import at offset 0. Node B's ledger scan cursor held at 12 with older non-document entries pending at offsets 8 and 11. The stacks on both revisions show the delivery workers blocked in `DTLSSend → readDTLSFrame` while reading the four-byte receipt header. The handshake has a deadline, but the receipt read has none. The serial worker cannot reach later entries while that read waits. This explains the sampled import failure with the edit already accepted locally. The smallest proposed change is a bounded post-handshake exchange that returns on timeout so the existing durable ledger can record the failed attempt and the worker can continue. Require a test where an older send receives no receipt and a later document envelope still gets delivered (DI-pirov, DR-rubaj).
+- **Receipt EOF:** Both revisions also return immediate EOF in the isolated receipt assertion. `handleDTLSConnection` sends the receipt and immediately closes. The framing writes the header and body separately. Early close or missing frame delivery is a hypothesis for this EOF. The blocked-read stacks and the immediate EOF do not identify the same failure path. A follow-up should isolate receipt write completion, close ordering, and sender reads before changing framing or adding a new acknowledgment (DI-higom, DI-pirov, DR-rubaj).
+- **UDP rebind:** The restart fixture calls `cancelB()` and tries the same port again without a shutdown barrier. `StartDTLSPeerDelivery` closes the listener from a cancellation goroutine, and Pion's listener can leave already accepted sessions open on the underlying UDP socket. The repeated same-address failures on each commit show that invoking cancellation is insufficient to establish release. The smallest proposed change is to wait for explicit socket-release completion before rebinding, including closure of active accepted sessions when they retain the port. Keep the fixed endpoint in the restart test so it continues to prove reconnection to the same peer (DI-pirov, DR-rubaj).
+- **Browser and suite deadlines:** The paired full-suite stacks identify budget exhaustion during two different browser actions. They do not show a Chrome shutdown hang in these runs. Keep per-fixture readiness, edit acceptance, peer delivery, and shutdown distinguishable when reporting errors, and give graceful Chrome cleanup a bounded context. Recheck the individual DTLS fixtures after bounding delivery and restart, then run the full suite with a recorded budget. Treat the earlier standalone browser-deadline mechanism as unresolved under DR-rubaj.
+
+### Local-relay control and cleanup
+
+```sh
+# Use the same short TMPDIR and isolated XDG paths as the corrected runs.
+GRID_EDITOR_RECONNECT_PROOF=1 go test ./service \
+  -run '^(TestHeadlessBrowsersReplayOfflineEditsIntoAcceptedFeed)$' -count=1 -v -timeout=90s
+GRID_EDITOR_RECONNECT_PROOF=1 go test ./service \
+  -run '^(TestHeadlessBrowsers(ReplayOfflineEditsIntoAcceptedFeed|RecoverFromOlderSnapshotAfterRelayRestart)|TestPostSyncReturnsFirstLocalReceiptAcrossRetryAndRestart)$' \
+  -count=1 -v -timeout=90s
+```
+
+The first command on `3633a67` exited 1, with the expected five-record accepted feed missing both offline edits. The second on `6342197` exited 0, with seven accepted records matching both browsers, an older snapshot at cursor 17 followed by four accepted changes after restart, and a passing original-receipt deduplication test. Investigation changes are confined to this report. Any product or protocol change requires the repository's thought experiment when alternatives remain, decision framing, and a recorded Decision Intent before implementation.
+
+After recording the results, process inspection found no running test browser, sidecar, or tracer associated with the private root. The root, its Git archives, fixtures, logs, and caches were removed, and its absence was verified. Inspection of the original checkout found only this report edit and the pre-existing untracked `TEMP-HANDOFF.md`.
+
+## DI-bulur direct-DTLS implementation
+
+JJ approved [TE-fufol](../thought-experiments/TE-fufol-bounded-dtls-receipts-and-shutdown.md) and intake items 1–6 under DR-rubaj. [DI-bulur](../../../TODO/TODO-ditaz-ex3-dtls-grid-editor.md#di-bulur) locks the five-second handshake and five-second post-handshake exchange limits. The peer keeps the existing serial ledger, ordering, and wire format. A failed exchange leaves its original signed envelope pending. On shutdown, the worker leaves an interrupted entry in the durable ledger, and the node reports completion after the listener, sessions, and outbound workers have finished. The in-process restart fixtures wait for that result before binding the same endpoint.
+
+### Verification commands
+
+Commands were run from `ex3.5-grid-editor-dtls` with a short `TMPDIR`, isolated XDG data, state and profile directories, and a Go build cache inside the approved private `/tmp/jj169b-dtls-fufol.*` root. All traffic used loopback and fictional state.
+
+```sh
+go test ./transport ./service \
+  -run '^(TestDTLSSend(TimesOut|Cancels)WaitingForReceipt|TestDirectDTLS(ReceiptTimeoutPreservesQueuedEnvelope|ShutdownWaitsForUDPRelease|RetriesAfterLossAndReceiverRestart))$' \
+  -count=1 -v -timeout=80s
+go test ./transport -run '^TestDTLSSendReturnsPeerReceipt$' -count=1 -v -timeout=15s
+go test ./service -run "^$FIXTURE$" -count=1 -v -timeout=45s
+GRID_EDITOR_RECONNECT_PROOF=1 go test ./service \
+  -run '^(TestHeadlessBrowsers(ReplayOfflineEditsIntoAcceptedFeed|RecoverFromOlderSnapshotAfterRelayRestart)|TestPostSyncReturnsFirstLocalReceiptAcrossRetryAndRestart)$' \
+  -count=1 -v -timeout=90s
+go vet ./...
+errcheck ./...
+go test ./... -count=1 -v -timeout=120s
+git diff --check
+```
+
+### First individual runs
+
+| Individually run fixture | Result |
+| --- | --- |
+| `TestDTLSSendReturnsPeerReceipt` | Passed (0.01s). The cause of the earlier intermittent immediate EOF stays open under DR-rubaj. |
+| `TestHeadlessBrowserOpensImportedDocumentAfterDirectDTLSDelivery` | Passed (23.27s). |
+| `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` | Failed (43.18s). The returning edit rendered, but the originating node's persisted snapshot still contained Browser A's text. |
+| `TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS` | Failed (19.91s). The test reported a temp-directory cleanup error, `node-a/dtls: directory not empty`. |
+| `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` | Failed (27.52s). The receiver rebound the port and retained one accepted sync record, with two required. |
+| `TestNeovimSidecarOpensImportedDocumentAfterDirectDTLSDelivery` | Passed (0.81s). |
+| `TestHeadlessBrowserLateJoinRendersSharedText` | Passed (3.72s). |
+
+After these runs, the peer worker was tightened to leave the already-durable entry untouched when cancellation interrupts the exchange. This avoids starting another ledger write once stop is observed. The three affected browser fixtures, focused transport and shutdown tests, DI-mafan controls, and full suite were selected for a follow-up run against that change.
+
+The first full-suite run exited 1. It recorded a Chrome context deadline in `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS`, one of two expected sync records in `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart`, and a receipt-read deadline in `TestDirectDTLSPeerReplicationPersistsSignedEnvelope`. The service package hit its 120-second cap while the newly added queued-envelope fixture was two seconds into its run. The transport package passed. The queued-envelope fixture passed independently in the focused run.
+
+### Final-code individual and focused results
+
+- The focused deadline and shutdown command exited 0. The withheld receipt reached the five-second exchange deadline (5.02s), the caller-cancellation test passed (0.02s), and the original queued envelope survived timeout and restart while later eligible changes progressed (5.43s). The shutdown fixture passed four consecutive starts on the same UDP endpoint with two active sessions per start. The UDP loss-and-restart service check also passed (0.53s).
+- `TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS` passed (15.69s). `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` passed (19.36s).
+- `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` failed (27.61s), reporting `chrome direct-DTLS browser session: context deadline exceeded` at the final Browser A reopen. The final-code run still logged intermittent direct-peer receipt EOF. These results do not establish a cause for that EOF.
+- All three DI-mafan controls passed with their existing assertions. The reconnect fixture matched both browser documents and independent replay of seven accepted records. The separate restart fixture reopened both browsers at snapshot cursor 17 and recovered four later accepted changes. Original-receipt deduplication also passed.
+- `go vet ./...`, `errcheck ./...`, and `git diff --check` exited 0.
+
+### Final-code full suite
+
+`go test ./... -count=1 -v -timeout=120s` exited 1. This run reported the following before reaching its package limit:
+
+| Test | Full-suite result |
+| --- | --- |
+| `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` | One of two expected sync messages (22.55s). |
+| `TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS` | Chrome context deadline at the final browser reopen (33.82s). |
+| `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` | One of two expected sync messages after restart (28.05s). |
+| `TestDTLSSendReturnsPeerReceipt` | `send: read direct peer receipt: context deadline exceeded` (5.01s). The earlier isolated invocation had passed. |
+
+The service package hit the 120-second timeout (120.063s), with `TestDirectDTLSReceiptTimeoutPreservesQueuedEnvelope` one second into its run. That fixture completed successfully when tested with the focused command. The transport package exited 1 in 10.052s. These per-fixture and package results are distinct. DR-rubaj remains open for direct-DTLS qualification and the immediate receipt EOF.
+
+Process inspection found no remaining test processes associated with `/tmp/jj169b-dtls-fufol.mAEU8ASg`. The private root and all of its profiles, relay state, temporary binaries, caches, and logs were removed. Its absence was verified.
+
+### Two additional focused regressions
+
+The follow-up adds subtests under the existing DI-bulur test names and preserves their original assertions. Each case exercises the existing production interfaces.
+
+| Subtest | Result |
+| --- | --- |
+| `TestDTLSSendTimesOutWaitingForReceipt/partial_receipt` | Passed in 5.01s. The peer sent a complete length header and four of eight receipt bytes, then held the connection open. The exchange returned a deadline error with no receipt. |
+| `TestDirectDTLSShutdownWaitsForUDPRelease/deadline_during_shutdown` | Passed in 0.02s. An accepted handler remained in flight after cancellation, and the bounded shutdown wait expired. The client obtained no acceptance receipt. After releasing the handler and waiting for confirmed shutdown, the replacement bound the same UDP socket address. The accepted envelope remained present exactly once. Three repeat runs passed. |
+
+```sh
+go test ./transport ./service \
+  -run '^(TestDTLSSend(TimesOut|Cancels)WaitingForReceipt|TestDirectDTLS(ReceiptTimeoutPreservesQueuedEnvelope|ShutdownWaitsForUDPRelease|RetriesAfterLossAndReceiverRestart))$' \
+  -count=1 -v -timeout=90s
+go test ./service \
+  -run '^TestDirectDTLSShutdownWaitsForUDPRelease$/^deadline_during_shutdown$' \
+  -count=3 -v -timeout=30s
+errcheck ./...
+git diff --check
+```
+
+The focused command and the repeat command exited 0. `errcheck` and the diff check also passed. The follow-up verification directory `/tmp/jj169b-dtls-fufol.67JNvkMs` was removed after its test processes exited. The full-suite failures and immediate receipt EOF remain open under DR-rubaj. This follow-up records focused evidence only.
+
+### Stalled-write regression
+
+The approved private `exchangeDTLSFrames` helper in `transport/session.go` holds the existing post-handshake exchange. `DTLSSendContext` uses it after establishing the DTLS connection. The public API, five-second exchange budget, and frame bytes are unchanged.
+
+Both stalled-write subtests use a synchronous in-memory connection. The peer reads the complete four-byte header and leaves the payload unread, so the exchange cannot reach a receipt read. Both subtests assert a write-phase error and an empty receipt. The exchange-deadline case passed in 5.00s. The caller-cancellation case passed in under 0.01s and reported cancellation. The same invocation passed the original withheld-receipt and cancellation tests and the partial-receipt subtest.
+
+```sh
+go test ./transport -run '^TestDTLSSend(TimesOut|Cancels)WaitingForReceipt$' \
+  -count=1 -v -timeout=45s
+errcheck ./...
+git diff --check
+```
+
+The focused command, `errcheck`, and diff check exited 0. The approved private workspace `/tmp/jj169b-dtls-fufol.YemEVNKj` was removed after verification. The full-suite failures and immediate receipt EOF remain open under DR-rubaj.
+
+The reviewed DI-bulur delivery includes the passing focused transport, direct-peer lifecycle, and DI-mafan checks recorded above. The full-suite failures and immediate receipt EOF remain unresolved under DR-rubaj.
+
+Next: Review the remaining direct-DTLS qualification evidence under DR-rubaj.

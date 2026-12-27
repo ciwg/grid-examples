@@ -684,7 +684,9 @@ func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 		t.Fatalf("new node b: %v", err)
 	}
 	ctxB, cancelB := context.WithCancel(context.Background())
-	if _, err := appB.StartDTLSPeerDelivery(ctxB, service.DTLSPeerConfig{ListenEndpoint: endpointB}); err != nil {
+	defer cancelB()
+	nodeB, err := appB.StartDTLSPeerDelivery(ctxB, service.DTLSPeerConfig{ListenEndpoint: endpointB})
+	if err != nil {
 		t.Fatalf("start node b dtls: %v", err)
 	}
 	waitForBrowserSyncMessageCount(t, appB, documentID, 1)
@@ -697,6 +699,9 @@ func TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart(t *testing.T) {
 	}
 	serverBFirst.Close()
 	cancelB()
+	// Intent: Rebind the same endpoint only after the prior listener has
+	// released its socket, including active accepted sessions. Source: DI-bulur.
+	waitForDTLSPeerShutdown(t, nodeB)
 
 	const duringRestart = "browser edit persisted while receiver restarted"
 	serverASecond := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: duringRestart, participantID: "browser-alice", displayName: "Browser Alice", color: "#1d6fd6"})

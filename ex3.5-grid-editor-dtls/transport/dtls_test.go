@@ -2,9 +2,16 @@ package transport
 
 import (
 	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
 	"io"
+	"net"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestDTLSDialExchangesBytesWithPinnedPeer(t *testing.T) {
@@ -114,6 +121,231 @@ func TestDTLSSendReturnsPeerReceipt(t *testing.T) {
 	}
 	if err := <-serverResult; err != nil {
 		t.Fatalf("serve: %v", err)
+	}
+}
+
+// Intent: Withhold a receipt on a live session so these tests exercise
+// a stalled exchange rather than the separate immediate EOF. Source: DI-bulur.
+func TestDTLSSendTimesOutWaitingForReceipt(t *testing.T) {
+	testDTLSSendWithoutReceipt(t, false)
+	t.Run("stalled write", func(t *testing.T) {
+		for _, test := range []struct {
+			name      string
+			interrupt bool
+		}{
+			{name: "exchange deadline"},
+			{name: "caller cancellation", interrupt: true},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				connection, peer := net.Pipe()
+				t.Cleanup(func() {
+					if err := errors.Join(connection.Close(), peer.Close()); err != nil {
+						t.Error(err)
+					}
+				})
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				const payload = "fictional change"
+				type exchangeResult struct {
+					receipt []byte
+					err     error
+				}
+				result := make(chan exchangeResult, 1)
+				go func() {
+					receipt, err := exchangeDTLSFrames(ctx, connection, []byte(payload))
+					result <- exchangeResult{receipt, err}
+				}()
+				if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				// Intent: Read only the header of the synchronous pipe so the
+				// payload write must stall before receipt processing. Source: DI-bulur.
+				var length [4]byte
+				if _, err := io.ReadFull(peer, length[:]); err != nil {
+					t.Fatalf("read frame header: %v", err)
+				}
+				if got := binary.BigEndian.Uint32(length[:]); got != uint32(len(payload)) {
+					t.Fatalf("frame size = %d, want %d", got, len(payload))
+				}
+
+				wait := dtlsExchangeTimeout + 3*time.Second
+				if test.interrupt {
+					cancel()
+					wait = 2 * time.Second
+				}
+				select {
+				case got := <-result:
+					if len(got.receipt) != 0 || !errors.Is(got.err, os.ErrDeadlineExceeded) ||
+						!strings.HasPrefix(got.err.Error(), "write direct peer message:") {
+						t.Fatalf("stalled write returned receipt %q and error %v, want a write deadline", got.receipt, got.err)
+					}
+					if test.interrupt && !errors.Is(got.err, context.Canceled) {
+						t.Fatalf("stalled write after cancellation returned %v", got.err)
+					}
+				case <-time.After(wait):
+					t.Fatal("payload write remained blocked")
+				}
+			})
+		}
+	})
+	t.Run("partial receipt", func(t *testing.T) {
+		serverIdentity, _, _, err := NewDTLSIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientIdentity, _, _, err := NewDTLSIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener, err := DTLSListen("127.0.0.1:0", serverIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		partialSent := make(chan struct{})
+		release := make(chan struct{})
+		peerResult := make(chan error, 1)
+		go func() {
+			peerResult <- func() (err error) {
+				connection, err := listener.Accept()
+				if err != nil {
+					return err
+				}
+				defer func() { err = errors.Join(err, connection.Close()) }()
+				payload, err := readDTLSFrame(connection)
+				if err != nil {
+					return err
+				}
+				if string(payload) != "fictional change" {
+					return fmt.Errorf("received %q, want fictional change", payload)
+				}
+				// Intent: Deliver the receipt header and part of its body, then
+				// keep the connection open to test the body read. Source: DI-bulur.
+				if _, err := connection.Write([]byte{0, 0, 0, byte(len("accepted"))}); err != nil {
+					return err
+				}
+				if _, err := io.WriteString(connection, "acce"); err != nil {
+					return err
+				}
+				close(partialSent)
+				<-release
+				return nil
+			}()
+		}()
+		t.Cleanup(func() {
+			close(release)
+			if err := listener.Close(); err != nil {
+				t.Error(err)
+			}
+			select {
+			case err := <-peerResult:
+				if err != nil {
+					t.Error(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("partial-receipt peer did not shut down")
+			}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		type exchangeResult struct {
+			receipt []byte
+			err     error
+		}
+		result := make(chan exchangeResult, 1)
+		go func() {
+			receipt, err := DTLSSendContext(ctx, listener.Addr().String(), clientIdentity, serverIdentity.DER, serverIdentity.Fingerprint, []byte("fictional change"))
+			result <- exchangeResult{receipt, err}
+		}()
+		select {
+		case <-partialSent:
+		case got := <-result:
+			t.Fatalf("exchange ended before peer sent the partial receipt: %v", got.err)
+		case <-time.After(dtlsHandshakeTimeout):
+			t.Fatal("peer did not send the partial receipt")
+		}
+		select {
+		case got := <-result:
+			if len(got.receipt) != 0 || !errors.Is(got.err, context.DeadlineExceeded) {
+				t.Fatalf("incomplete receipt = %q, error = %v, want no receipt and a deadline", got.receipt, got.err)
+			}
+		case <-time.After(dtlsExchangeTimeout + 3*time.Second):
+			t.Fatal("incomplete receipt did not time out")
+		}
+	})
+}
+
+func TestDTLSSendCancelsWaitingForReceipt(t *testing.T) {
+	testDTLSSendWithoutReceipt(t, true)
+}
+
+func testDTLSSendWithoutReceipt(t *testing.T, interrupt bool) {
+	t.Helper()
+	serverIdentity, _, _, err := NewDTLSIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientIdentity, _, _, err := NewDTLSIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := DTLSListen("127.0.0.1:0", serverIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverContext, cancelServer := context.WithCancel(context.Background())
+	received := make(chan string, 1)
+	release := make(chan struct{})
+	served := make(chan error, 1)
+	go func() {
+		served <- DTLSServe(serverContext, listener, func(payload []byte) ([]byte, error) {
+			received <- string(payload)
+			<-release
+			return []byte("accepted"), nil
+		})
+	}()
+	t.Cleanup(func() {
+		cancelServer()
+		close(release)
+		select {
+		case err := <-served:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("receipt fixture did not shut down")
+		}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := DTLSSendContext(ctx, listener.Addr().String(), clientIdentity, serverIdentity.DER, serverIdentity.Fingerprint, []byte("fictional change"))
+		result <- err
+	}()
+	select {
+	case payload := <-received:
+		if payload != "fictional change" {
+			t.Fatalf("received %q", payload)
+		}
+	case err := <-result:
+		t.Fatalf("exchange ended before peer received the change: %v", err)
+	case <-time.After(dtlsHandshakeTimeout):
+		t.Fatal("peer did not receive the change")
+	}
+	want := context.DeadlineExceeded
+	wait := dtlsExchangeTimeout + 3*time.Second
+	if interrupt {
+		cancel()
+		want = context.Canceled
+		wait = 2 * time.Second
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, want) {
+			t.Fatalf("exchange error = %v, want %v", err, want)
+		}
+	case <-time.After(wait):
+		t.Fatalf("exchange did not return %v", want)
 	}
 }
 

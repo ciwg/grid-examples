@@ -7,6 +7,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/transport"
@@ -33,6 +34,32 @@ type DTLSPeerConfig struct {
 type DTLSPeerNode struct {
 	Identity transport.DTLSIdentity
 	Endpoint string
+	shutdown *dtlsPeerShutdown
+}
+
+type dtlsPeerShutdown struct {
+	shutdownDone chan struct{}
+	err          error
+}
+
+// WaitForShutdown reports the result of stopping the node. A caller may wait
+// again after its own deadline. Intent: Require confirmed shutdown before
+// starting a replacement on this endpoint. Source: DI-bulur.
+func (node DTLSPeerNode) WaitForShutdown(ctx context.Context) error {
+	if node.shutdown == nil {
+		return fmt.Errorf("dtls peer node has no shutdown state")
+	}
+	select {
+	case <-node.shutdown.shutdownDone:
+		return node.shutdown.err
+	default:
+	}
+	select {
+	case <-node.shutdown.shutdownDone:
+		return node.shutdown.err
+	case <-ctx.Done():
+		return fmt.Errorf("wait for dtls peer shutdown: %w", ctx.Err())
+	}
 }
 
 // StartDTLSPeerDelivery starts direct peer ingress and durable outbound retry.
@@ -54,14 +81,22 @@ func (app *App) StartDTLSPeerDelivery(ctx context.Context, peerConfig DTLSPeerCo
 	if err != nil {
 		return DTLSPeerNode{}, err
 	}
+	endpoint := listener.Addr().String()
+	peerContext, cancelPeers := context.WithCancel(ctx)
+	shutdown := &dtlsPeerShutdown{shutdownDone: make(chan struct{})}
+	var workers sync.WaitGroup
+	for _, peerInvite := range peerConfig.Peers {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			app.deliverDTLSPeer(peerContext, identity, peerInvite)
+		}()
+	}
+	// Intent: Publish a shutdown result only after accepted sessions release
+	// the listener and outbound workers finish their final ledger handling.
+	// Source: DI-bulur.
 	go func() {
-		<-ctx.Done()
-		if closeErr := listener.Close(); closeErr != nil {
-			log.Printf("grid dtls listener close: %v", closeErr)
-		}
-	}()
-	go func() {
-		serveErr := transport.DTLSServe(ctx, listener, func(payload []byte) ([]byte, error) {
+		serveErr := transport.DTLSServe(peerContext, listener, func(payload []byte) ([]byte, error) {
 			if err := app.IngestRawBase64(string(payload)); err != nil {
 				return nil, err
 			}
@@ -70,12 +105,12 @@ func (app *App) StartDTLSPeerDelivery(ctx context.Context, peerConfig DTLSPeerCo
 		if serveErr != nil {
 			log.Printf("grid dtls peer serve: %v", serveErr)
 		}
+		cancelPeers()
+		workers.Wait()
+		shutdown.err = serveErr
+		close(shutdown.shutdownDone)
 	}()
-	for _, peerInvite := range peerConfig.Peers {
-		peerInvite := peerInvite
-		go app.deliverDTLSPeer(ctx, identity, peerInvite)
-	}
-	return DTLSPeerNode{Identity: identity, Endpoint: listener.Addr().String()}, nil
+	return DTLSPeerNode{Identity: identity, Endpoint: endpoint, shutdown: shutdown}, nil
 }
 
 func (app *App) deliverDTLSPeer(ctx context.Context, identity transport.DTLSIdentity, peerInvite DTLSPeerInvite) {
@@ -92,6 +127,9 @@ func (app *App) deliverDTLSPeer(ctx context.Context, identity transport.DTLSIden
 	deliveryTicker := time.NewTicker(dtlsPeerDeliveryInterval)
 	defer deliveryTicker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		entries, nextOffset := app.PeerEntriesSince(ledger.scanOffset(), defaultFeedLimit)
 		if len(entries) > 0 {
 			if err := ledger.add(entries, nextOffset); err != nil {
@@ -99,7 +137,17 @@ func (app *App) deliverDTLSPeer(ctx context.Context, identity transport.DTLSIden
 			}
 		}
 		for _, pending := range ledger.pending() {
-			receipt, sendErr := transport.DTLSSend(peerInvite.Endpoint, identity, peerCertificateDER, peerInvite.CertificateFingerprint, []byte(pending.Entry.RawBase64))
+			if ctx.Err() != nil {
+				return
+			}
+			// Intent: Bound each attempt while keeping the original envelope
+			// available to the existing serial retry pass. Source: DI-bulur.
+			receipt, sendErr := transport.DTLSSendContext(ctx, peerInvite.Endpoint, identity, peerCertificateDER, peerInvite.CertificateFingerprint, []byte(pending.Entry.RawBase64))
+			if ctx.Err() != nil {
+				// Shutdown leaves this already-durable entry for the next worker
+				// instead of starting a new ledger write during cancellation.
+				return
+			}
 			if sendErr != nil || string(receipt) != "accepted" {
 				deliveryErr := sendErr
 				if deliveryErr == nil {

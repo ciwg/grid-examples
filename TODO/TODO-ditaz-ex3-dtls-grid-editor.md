@@ -150,6 +150,17 @@
   invitation flow, scripts, tests, documentation, and this TODO record.
 - Supersedes: DI-ditaz, DI-puzoj, DI-badig
 
+### DI-bulur
+
+- ID: DI-bulur
+- Date: 2026-12-26 15:32:35
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Lock TE-fufol Alternative 2 and intake items 1–6 under DR-rubaj for TODO ditaz.2 and ditaz.3. Bound direct-peer handshake at the existing five seconds and the complete post-handshake request write and receipt read at five seconds, subject to earlier caller cancellation. Require successful shutdown with confirmed UDP release before an in-process replacement starts on the same endpoint.
+- Intent: Let the serial delivery worker make progress when an exchange stalls and make same-endpoint restart depend on actual socket release.
+- Constraints: Preserve exact pending envelope bytes and CID, current causal eligibility and retry cadence, durable ledger format, wire framing, signed admission, and DI-mafan regression assertions. Only the full existing accepted receipt clears the matching pending entry. If release cannot be confirmed, report failure and do not start a replacement. Immediate receipt EOF remains open under DR-rubaj, and individual results must be recorded separately from the full suite.
+- Affects: The exact paths, names, test requirements, and one private /tmp/jj169b-dtls-fufol.* runtime root specified by intake 1–6 in [TE-fufol](../ex3.5-grid-editor-dtls/docs/thought-experiments/TE-fufol-bounded-dtls-receipts-and-shutdown.md).
+
 ## Work items
 
 - [ ] ditaz.1 Copy Ex3 into the approved experimental directory.
