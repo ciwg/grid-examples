@@ -1005,3 +1005,76 @@ B's deliberate unavailability did not block A's local readiness in this run. A's
 Verified that no diagnostic process referenced `/tmp/jj169b-browser-readiness-15e3b8b.Zb2S0GZ3`, removed it after recording the evidence, and verified its absence (exit 0). Only this coordination report changed in the working checkout.
 
 Next: Keep the full-check action deadline open and leave readiness behavior as-is. This approved diagnostic stopped after one run.
+
+### Instrumented full Go suite at `15e3b8b`
+
+Ran one instrumented suite from a clean archive of `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce` with fictional fixture data. The runtime matched the earlier full check: Go 1.24.13, Node 22.22.1, Chrome 158.0.8127.36, Neovim 0.9.5, chromedp v0.13.0, and Pion DTLS v3.1.15. The installed copies matched 27 browser and four sidecar lockfile versions, with the local awareness package copied into the archive. Go used the installed offline module proxy with `GOFLAGS="-mod=readonly -modcacherw"`. The default Go concurrency, test timeouts, readiness predicate, assertions, and opt-in settings were preserved. The supervisor capped the suite invocation at 15 minutes with zero retries.
+
+```sh
+go test -json -count=1 ./...
+```
+
+Started 2026-12-27 at 03:03:31.609 UTC. Finished at 03:06:24.708 UTC after 173.101s, exit **1**. Three assertions failed in `service` (130.654s). No Go package timed out, and the outer cap did not terminate the run. `transport` passed (16.097s). The JSON stream recorded 182 passing, three failing, and two skipped tests or subtests. The two skips were the existing opt-in local-relay browser proofs. Twelve packages passed, one failed, and ten contained no tests.
+
+The archive-only observers captured Go test run, pause, resume, and outcome events. They also logged Chrome actions and readiness state changes, independent teardown results, sidecar message types, feed counts and saved cursors, direct UDP listener start and shutdown, handshake outcomes, frame byte counts, handler entry, and per-envelope send results. A supervisor sampled only the suite's observed descendants and aggregate load about once a second. The frame trace measures application writes and reads. It does not measure UDP datagram arrival, the receiver's handshake completion, or the proxy's per-datagram forwarding. Synchronous trace writes and browser console events can perturb scheduling, including the interval between writing a frame header and body. Sampling adds overhead and can miss short-lived processes. There was no same-run uninstrumented control to quantify those effects. All times below are UTC.
+
+| Test failure | Time and last confirmed boundary |
+| --- | --- |
+| `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` (21.70s) | Ran 03:04:38.362–03:05:00.067. Browser B rendered its edit and saved it at snapshot cursor 16 by 03:04:47.954. At 03:04:59.970, A's accepted feed still had **1 of 2** expected records (`browser_startup_test.go:576`). The final A browser and snapshot assertions were never reached. On the B-to-A return path, send attempts at outbound offsets 7, 8, and 10 wrote a 4-byte header and a 676-byte body each. A's application read all four header bytes, then zero body bytes with EOF after the sender's receipt wait ended. Offset 9 received an acceptance receipt. The trace did not identify which outbound CID carried B's edit, so the partial deliveries cannot be assigned to that exact change. |
+| `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` (25.56s) | Ran 03:05:27.874–03:05:53.430. B's first browser rendered the initial edit. A's second Chrome session, after B's confirmed shutdown, reached WebRTC sync, WebRTC awareness, and `status-ready` at 03:05:40.507. Its Chrome actions and teardown returned nil. A saved the second edit at cursor 10 by 03:05:41.375. B rebound its UDP listener at 03:05:41.379, then still had **1 of 2** expected accepted records at 03:05:53.392 (`browser_startup_test.go:1048` in the archive). The earlier Chrome action deadline did not recur. Offset 5's handshake began before rebind and timed out afterward. Offset 6 started after rebind and also timed out. The next attempt was canceled at teardown. No post-rebind request reached the observed application-frame read, and the final B browser never opened. The trace does not identify the second edit's exact CID in the queue or show where the handshake stalled on the proxy path. |
+| `TestDirectDTLSPersistentQueueSkipsBlockedEnvelopeAndRetriesAfterRestart` (5.01s) | Ran 03:06:10.303–03:06:15.311. For intentionally blocked offset 0, the sender completed its handshake and wrote 4 header bytes and 564 body bytes. The receiver read 4 header bytes, then **0 of 564** body bytes and EOF after the sender's 5-second receipt wait ended. The handler never ran for that attempt and never returned the intended `retry` receipt. Offset 1 then reached the handler and its acceptance receipt returned at 03:06:15.311, at the same millisecond as the fixture reported `timed out waiting for 1 synchronized messages` (`dtls_peer_test.go:570`). The fixture stopped at the initial feed wait before checking bypass order, restarting A, or checking replay and deduplication. This locates the offset 0 stall at the same application-frame boundary as the earlier header-only observation. Datagram arrival and the pre-completion mechanism were not measured here. |
+
+The two earlier mixed-editor failures did not recur. Browser/Neovim convergence passed (6.71s). The mixed-editor restart passed (15.46s), including the expected older saved snapshot at cursor 5, replay of the exact accepted Neovim record at offset 6 (0.12s), and fresh-browser rendering with B offline (2.25s). The expected stale snapshot in that fixture is recovery evidence. Both receipt tests also passed with all 4 header and 16 request body bytes reaching the handler. The withheld-receipt test (15.02s including subtests) reached its intended deadline. The caller-cancellation test passed in under 0.01s. The direct transport loss/restart fixture (0.30s), same-port UDP shutdown fixture (0.12s), and DI-hufif admission regression (5.07s) passed in this suite.
+
+Across 166 resource samples, aggregate one-minute load ranged from 40.58 to 49.69. The service and transport test processes overlapped in 15 samples, Chrome and transport in 12, and Chrome and Node in 19. All three failed tests started after the transport package exited at 03:04:29.031. The failed browser windows overlapped owned Chrome subprocesses, peaking at 12 in each. The queue failure window showed neither Chrome nor Node in its five samples. No DTLS UDP bind failure was logged. Resource overlap does not establish a cause for any of the failures.
+
+The original `make check` remains failed (exit 2), with its separate Chrome action deadline and five original Go failures preserved. This instrumented run did not execute the Makefile recipe or the unrun Pion comparison. No dependencies, readiness logic, or product code in the checkout changed. DR-rubaj remains open.
+
+The supervisor found no remaining live observed suite processes. Removed `/tmp/jj169b-suite-diagnostic.CDMroSWZ` after preserving the sanitized evidence and verified the directory was absent (exit 0). Only this report changed in the checkout.
+
+Next: Review the distinct pre-frame handshake and incomplete-frame boundaries before selecting a follow-up under DR-rubaj. The approved diagnostic ended after one suite run.
+
+### Focused restart through the existing packet-loss proxy at `15e3b8b`
+
+Ran one instrumented fixture from a clean `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce` archive using Go 1.24.13 and Pion DTLS v3.1.15 from the installed offline module cache. It used the existing fixture proxy with one configured datagram drop, the normal DTLS send path, and B's persisted identity. The five-second handshake, exchange, and shutdown-wait limits were preserved. Only the archive contained the temporary fixture and trace logging. The proxy's forwarding and error-exit behavior was preserved. The trace records application and socket API results and captures no packet contents. Logging can affect scheduling.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestDiagnosticRestartThroughExistingPacketLossProxy$' -count=1 -v -timeout=90s
+```
+
+The fixture failed in 11.03s (package 11.043s, exit 1) at its post-rebind delivery assertion. All times below are UTC on 2026-12-27. The proxy listened at `127.0.0.1:37986` and targeted B at `127.0.0.1:45447`.
+
+| Time | Last observed boundary |
+| --- | --- |
+| 03:15:45.872 | The original client (port 51272) obtained `accepted` for the first envelope after the configured drop. B had one matching accepted record. B's shutdown then returned successfully. |
+| 03:15:45.873 | A new client (port 49216) sent while B was down. The proxy created upstream flow port 36066 and its first send returned successfully. Both the original and down-phase return loops then exited on upstream `read: connection refused` before cleanup. |
+| 03:15:48.878 | A retransmission from port 49216 reached the proxy. The upstream write returned zero bytes with `write: connection refused`. The shared forwarding loop exited immediately, before B rebound. This was the last observed forwarding event. |
+| 03:15:50.874 | The down-phase attempt hit its handshake deadline. B rebound the same endpoint with the same certificate bytes and fingerprint. A fresh client (port 43617) began a handshake to the same proxy. |
+| 03:15:55.876 | The fresh client reached its handshake deadline. The proxy never logged a read or a new flow for port 43617, and B never reached a request-frame read from that attempt. B still had one feed record. |
+
+For the second envelope, CID `bafkreiekb33f3pxb5ozpcts2xfw273s6qle73l24rqevxzbbjyk3urcweq`, B had zero matching accepted sync records and zero matching raw records. The acceptance requirement of exactly one record with the original envelope bytes and change bytes failed because there was no record to compare. B's replacement node then confirmed shutdown, and proxy cleanup returned successfully.
+
+This run directly shows how a refused write for one fixture flow stops forwarding for fresh clients after B returns. The earlier browser-restart suite trace did not record the proxy errors, so this is a demonstrated explanation for the focused reproduction. It does not establish that every historical handshake timeout had the same cause. The incomplete-frame failures after successful sender handshakes and the Pion comparison remain separate. The comparison remains not run. No repository code, dependencies, or readiness behavior changed, and no broad suite was rerun. The original `make check` remains failed and DR-rubaj stays open.
+
+Verified that no diagnostic process referenced `/tmp/jj169b-restart-proxy.0m2OHiJE`. Removed the directory after preserving the evidence and verified it was absent (exit 0). Only this report changed in the checkout.
+
+Next: Review a fixture-only correction that retires a failed upstream flow while keeping the shared forward loop alive for new clients. Require the same restart sequence to deliver the second envelope exactly once by CID and exact bytes before returning to browser acceptance.
+
+### DI-parul fixture proxy flow retirement
+
+Locked DI-parul under DR-rubaj before editing the test helper. The proxy now retires a failed upstream flow while its shared forwarding loop stays available. Retirement removes only the current map owner, and shutdown closes and joins owned sockets and workers while surfacing unexpected shared-listener errors. The original browser-restart test function and its assertions match the original archive byte for byte. No production DTLS source, dependency, readiness behavior, packet-drop count, or test deadline changed.
+
+Both archives used revision `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce`, with the Go 1.24.13 and Pion DTLS v3.1.15 pins. The baseline contained only the new continuation assertion with the original proxy. The candidate contained the working test-file changes. Runtime files were isolated and no suite retry was used.
+
+| Check | Result |
+| --- | --- |
+| Original helper, `go test -mod=readonly -modcacherw ./service -run '^TestPacketLossProxyContinuesAfterUpstreamWriteFailure$' -count=1 -v -timeout=90s` | Expected failure, exit 1 (test 2.00s, package 2.019s). The receiver saw no later datagram and the forwarding assertion reported `i/o timeout`. |
+| Candidate, `go test -mod=readonly -modcacherw ./service -run '^TestPacketLossProxy(ContinuesAfterUpstreamWriteFailure\|PreservesReplacement\|ReportsSharedListenerFailure\|DeliversAfterReceiverRestart)$' -count=1 -v -timeout=90s` | Passed, exit 0 (package 6.054s). The first three tests each passed in under 0.01s. The same-endpoint and same-identity restart passed in 6.02s. B accepted exactly one copy of the second CID, with exact change bytes and exact raw envelope bytes. |
+| Unchanged browser restart, `go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart$' -count=1 -v -timeout=90s` | Passed once on the candidate, exit 0 (test 19.54s, package 19.570s). The fixture verified the configured drop, persistence of both browser edits at A, B's second accepted record after rebind, and B's rendering. The log contains upstream `connection refused` events during receiver downtime and Chrome DevTools event-decoding warnings. |
+| Candidate static error check, `GOFLAGS="-mod=readonly -modcacherw" errcheck ./...` | Passed, exit 0. |
+
+The earlier instrumented suite and original `make check` remain failed. The incomplete-frame failures and the unrun Pion comparison are separate. No full suite was rerun and DR-rubaj remains open.
+
+Verified no owned test, browser, or check process referenced `/tmp/jj169b-proxy-retirement.vvAwiXw6`. Removed it after recording the results and verified its absence (exit 0).
+
+Next: Review the four-file diff and the separate baseline, candidate, and unchanged browser-fixture outcomes before committing DI-parul.

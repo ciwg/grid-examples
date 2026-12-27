@@ -232,6 +232,19 @@
 - Constraints: Preserve real close cancellation, graceful timeout, allocator-exit uncertainty, profile-cleanup failures, and existing action errors. Preserve the existing 2-second graceful window, 3-second owned allocator wait, and the browser-restart fixture's 90-second budget and assertions. No production or DTLS scheduling change.
 - Affects: The approved harness test file and one private `/tmp/jj169b-chrome-close-correction.*` verification directory. Run the helper tests, a real blank-page Chrome comparison, and the unchanged browser-restart fixture separately. Record the evidence in the coordination report and return the uncommitted diff for review.
 
+
+### DI-parul
+
+- ID: DI-parul
+- Date: 2026-12-27 03:19:30 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Lock the approved fixture-only packet-loss proxy intake items 1–5 under DR-rubaj and TODO ditaz.3. In `service/browser_startup_test.go`, retire an upstream flow after a local dial, write, or read failure without terminating the shared forward loop. Only the exact map owner can remove a flow. Keep unexpected shared-listener errors visible through `Close` and join proxy-owned workers during teardown.
+- Intent: Keep the fixture's proxy available across deliberate receiver downtime so a refused write on one UDP flow cannot prevent the browser restart proof from reaching a rebound receiver.
+- Constraints: Preserve packet drop behavior, the existing fixture and delivery assertions, the five-second DTLS limits and 90-second browser fixture budget. Preserve production DTLS, dependencies, and browser readiness. The original full check remains failed, the Pion comparison remains not run, and DR-rubaj remains open.
+- Affects: `packetLossProxy`, including `retireFlow`, `recordProxyError`, `closing`, `workers`, and `proxyErr`, and the four approved regressions `TestPacketLossProxyContinuesAfterUpstreamWriteFailure`, `TestPacketLossProxyPreservesReplacement`, `TestPacketLossProxyReportsSharedListenerFailure`, and `TestPacketLossProxyDeliversAfterReceiverRestart` in the same test file. Verify the original helper then the candidate in one private `/tmp/jj169b-proxy-retirement.*` runtime. Run the unchanged browser-restart fixture once only after the focused checks pass, record separate outcomes and verified cleanup in the coordination report, and return the diff before committing.
+
+
 ## Work items
 
 - [x] ditaz.1 Copy Ex3 into the approved experimental directory.

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -1331,9 +1332,12 @@ type packetLossProxy struct {
 	upstream  *net.UDPAddr
 	dropFirst int
 
-	mu      sync.Mutex
-	dropped int
-	flows   map[string]*packetLossProxyFlow
+	mu       sync.Mutex
+	dropped  int
+	flows    map[string]*packetLossProxyFlow
+	closing  bool
+	workers  sync.WaitGroup
+	proxyErr error
 }
 
 type packetLossProxyFlow struct {
@@ -1357,6 +1361,7 @@ func newPacketLossProxy(t *testing.T, upstream string, dropFirst int) *packetLos
 		dropFirst: dropFirst,
 		flows:     make(map[string]*packetLossProxyFlow),
 	}
+	proxy.workers.Add(1)
 	go proxy.forward()
 	return proxy
 }
@@ -1372,29 +1377,45 @@ func (proxy *packetLossProxy) DroppedPackets() int {
 }
 
 func (proxy *packetLossProxy) Close() error {
+	// Intent: Stop admitting flows before closing the sockets that wake the
+	// forwarding workers. Surface unexpected listener failures after joining
+	// all workers. Source: DI-parul.
 	proxy.mu.Lock()
-	flows := make([]*packetLossProxyFlow, 0, len(proxy.flows))
-	for _, flow := range proxy.flows {
-		flows = append(flows, flow)
-	}
+	proxy.closing = true
+	flows := proxy.flows
+	proxy.flows = nil
 	proxy.mu.Unlock()
+
+	listenerErr := proxy.listener.Close()
+	if listenerErr != nil {
+		listenerErr = fmt.Errorf("close packet-loss proxy listener: %w", listenerErr)
+	}
 	for _, flow := range flows {
 		if err := flow.upstream.Close(); err != nil {
-			return err
+			proxy.recordProxyError(fmt.Errorf("close packet-loss proxy flow for %s: %w", flow.client, err))
 		}
 	}
-	return proxy.listener.Close()
+	proxy.workers.Wait()
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
+	return errors.Join(listenerErr, proxy.proxyErr)
 }
 
 func (proxy *packetLossProxy) forward() {
+	defer proxy.workers.Done()
 	buffer := make([]byte, 64*1024)
 	for {
 		count, client, err := proxy.listener.ReadFromUDP(buffer)
 		if err != nil {
+			proxy.recordProxyError(fmt.Errorf("read packet-loss proxy listener: %w", err))
 			return
 		}
 		packet := append([]byte(nil), buffer[:count]...)
 		proxy.mu.Lock()
+		if proxy.closing {
+			proxy.mu.Unlock()
+			return
+		}
 		if proxy.dropped < proxy.dropFirst {
 			proxy.dropped++
 			proxy.mu.Unlock()
@@ -1403,10 +1424,14 @@ func (proxy *packetLossProxy) forward() {
 		flow, flowErr := proxy.flowLocked(client)
 		proxy.mu.Unlock()
 		if flowErr != nil {
-			return
+			log.Printf("packet-loss proxy dial upstream for %s: %v", client, flowErr)
+			continue
 		}
 		if _, writeErr := flow.upstream.Write(packet); writeErr != nil {
-			return
+			if !errors.Is(writeErr, net.ErrClosed) {
+				log.Printf("packet-loss proxy write upstream for %s: %v", client, writeErr)
+			}
+			proxy.retireFlow(flow)
 		}
 	}
 }
@@ -1422,21 +1447,266 @@ func (proxy *packetLossProxy) flowLocked(client *net.UDPAddr) (*packetLossProxyF
 	}
 	flow := &packetLossProxyFlow{client: client, upstream: upstream}
 	proxy.flows[key] = flow
+	proxy.workers.Add(1)
 	go proxy.returnPackets(flow)
 	return flow, nil
 }
 
 func (proxy *packetLossProxy) returnPackets(flow *packetLossProxyFlow) {
+	defer proxy.workers.Done()
+	defer proxy.retireFlow(flow)
 	buffer := make([]byte, 64*1024)
 	for {
 		count, err := flow.upstream.Read(buffer)
 		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				log.Printf("packet-loss proxy read upstream for %s: %v", flow.client, err)
+			}
 			return
 		}
 		if _, writeErr := proxy.listener.WriteToUDP(buffer[:count], flow.client); writeErr != nil {
+			proxy.recordProxyError(fmt.Errorf("write packet-loss proxy listener to %s: %w", flow.client, writeErr))
 			return
 		}
 	}
+}
+
+func (proxy *packetLossProxy) retireFlow(flow *packetLossProxyFlow) {
+	// Intent: Isolate a failed UDP flow and let later packets recreate it.
+	// Only the current map owner removes the entry and closes its socket,
+	// so a late return worker cannot remove its replacement. Source: DI-parul.
+	key := flow.client.String()
+	proxy.mu.Lock()
+	if proxy.flows[key] != flow {
+		proxy.mu.Unlock()
+		return
+	}
+	delete(proxy.flows, key)
+	proxy.mu.Unlock()
+	if err := flow.upstream.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		proxy.recordProxyError(fmt.Errorf("retire packet-loss proxy flow for %s: %w", flow.client, err))
+	}
+}
+
+func (proxy *packetLossProxy) recordProxyError(err error) {
+	proxy.mu.Lock()
+	defer proxy.mu.Unlock()
+	if proxy.closing && errors.Is(err, net.ErrClosed) {
+		return
+	}
+	proxy.proxyErr = errors.Join(proxy.proxyErr, err)
+}
+
+// Intent: A failed write on an existing flow must leave the listener able
+// to forward the same client's next packet on a new flow. Source: DI-parul.
+func TestPacketLossProxyContinuesAfterUpstreamWriteFailure(t *testing.T) {
+	listen := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	receiver, err := net.ListenUDP("udp4", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := receiver.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	proxy := newPacketLossProxy(t, receiver.LocalAddr().String(), 0)
+	t.Cleanup(func() {
+		// The original helper returns early if the seeded socket is already
+		// closed. Release its listener even when running that control.
+		if err := proxy.Close(); err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				t.Error(err)
+			}
+			if closeErr := proxy.listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Error(closeErr)
+			}
+		}
+	})
+	destination, err := net.ResolveUDPAddr("udp4", proxy.Endpoint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.DialUDP("udp4", nil, destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	upstream, err := net.DialUDP("udp4", nil, receiver.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := upstream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	address := client.LocalAddr().(*net.UDPAddr)
+	proxy.mu.Lock()
+	proxy.flows[address.String()] = &packetLossProxyFlow{client: address, upstream: upstream}
+	proxy.mu.Unlock()
+	if err := receiver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for _, packet := range []string{"retire closed flow", "forward on replacement"} {
+		if _, err := client.Write([]byte(packet)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var packet [64]byte
+	count, _, err := receiver.ReadFromUDP(packet[:])
+	if err != nil || string(packet[:count]) != "forward on replacement" {
+		t.Fatalf("forward after upstream write failure: packet=%q err=%v", packet[:count], err)
+	}
+}
+
+func TestPacketLossProxyPreservesReplacement(t *testing.T) {
+	receiver, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := receiver.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	proxy := newPacketLossProxy(t, receiver.LocalAddr().String(), 0)
+	t.Cleanup(func() {
+		if err := proxy.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	client := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+	proxy.mu.Lock()
+	original, err := proxy.flowLocked(client)
+	proxy.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.retireFlow(original)
+	proxy.mu.Lock()
+	replacement, err := proxy.flowLocked(client)
+	proxy.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A late cleanup for the previous worker cannot unmap the new socket.
+	proxy.retireFlow(original)
+	proxy.mu.Lock()
+	current := proxy.flows[client.String()]
+	proxy.mu.Unlock()
+	if current != replacement || replacement == original {
+		t.Fatal("stale cleanup removed or reused the original flow")
+	}
+	if err := replacement.upstream.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatalf("replacement socket was closed: %v", err)
+	}
+}
+
+func TestPacketLossProxyReportsSharedListenerFailure(t *testing.T) {
+	proxy := newPacketLossProxy(t, "127.0.0.1:0", 0)
+	if err := proxy.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// No clients or return workers are active. Let the shared read observe
+	// the unexpected closure before beginning the normal proxy shutdown.
+	proxy.workers.Wait()
+	err := proxy.Close()
+	if !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), "read packet-loss proxy listener") {
+		t.Fatalf("unexpected shared listener failure was lost: %v", err)
+	}
+}
+
+// Intent: A refusal while B is offline must leave the proxy able to carry
+// the same signed envelope to B after rebind. Source: DI-parul.
+func TestPacketLossProxyDeliversAfterReceiverRestart(t *testing.T) {
+	const documentID = "fictional-packet-loss-proxy-restart"
+	sender := newLifecycleApp(t, filepath.Join(t.TempDir(), "node-a"))
+	rootB := filepath.Join(t.TempDir(), "node-b")
+	receiver := newLifecycleApp(t, rootB)
+	client, _, _, err := transport.NewDTLSIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	node, err := receiver.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := newPacketLossProxy(t, node.Endpoint, 1)
+	defer func() {
+		if err := proxy.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	makeEnvelope := func(text string) (crdt.SyncRecord, string) {
+		t.Helper()
+		record, err := sender.PostSync(documentID, "alice", "", base64.StdEncoding.EncodeToString([]byte(text)), "browser", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, _ := sender.PeerEntriesSince(record.Offset, 1)
+		if len(entries) != 1 || entries[0].EnvelopeCID != record.EnvelopeCID {
+			t.Fatalf("no exact outbound envelope for %s", record.EnvelopeCID)
+		}
+		return record, entries[0].RawBase64
+	}
+
+	first, firstRaw := makeEnvelope("fictional first edit")
+	receipt, err := transport.DTLSSend(proxy.Endpoint(), client, node.Identity.DER, node.Identity.Fingerprint, []byte(firstRaw))
+	before := receiver.SyncFeed(documentID, 0, 8).Messages
+	if err != nil || string(receipt) != "accepted" || len(before) != 1 || before[0].EnvelopeCID != first.EnvelopeCID {
+		t.Fatalf("initial proxy send: receipt=%q err=%v accepted=%d", receipt, err, len(before))
+	}
+	if proxy.DroppedPackets() != 1 {
+		t.Fatalf("dropped datagrams = %d, want 1", proxy.DroppedPackets())
+	}
+	cancel()
+	waitForDTLSPeerShutdown(t, node)
+
+	second, secondRaw := makeEnvelope("fictional second edit")
+	receipt, err = transport.DTLSSend(proxy.Endpoint(), client, node.Identity.DER, node.Identity.Fingerprint, []byte(secondRaw))
+	if len(receipt) != 0 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("send during receiver downtime: receipt=%q err=%v, want handshake deadline", receipt, err)
+	}
+
+	reopened := newLifecycleApp(t, rootB)
+	restart, stop := context.WithCancel(context.Background())
+	defer stop()
+	replacement, err := reopened.StartDTLSPeerDelivery(restart, service.DTLSPeerConfig{ListenEndpoint: node.Endpoint})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stop()
+		waitForDTLSPeerShutdown(t, replacement)
+	}()
+	if replacement.Endpoint != node.Endpoint || replacement.Identity.Fingerprint != node.Identity.Fingerprint ||
+		!bytes.Equal(replacement.Identity.DER, node.Identity.DER) {
+		t.Fatal("receiver endpoint or persisted identity changed on rebind")
+	}
+	before = reopened.SyncFeed(documentID, 0, 8).Messages
+	if len(before) != 1 || before[0].EnvelopeCID != first.EnvelopeCID {
+		t.Fatalf("unexpected receiver feed before fresh send: %+v", before)
+	}
+	receipt, err = transport.DTLSSend(proxy.Endpoint(), client, node.Identity.DER, node.Identity.Fingerprint, []byte(secondRaw))
+	if err != nil || string(receipt) != "accepted" {
+		t.Fatalf("post-rebind send: receipt=%q err=%v", receipt, err)
+	}
+	after := reopened.SyncFeed(documentID, 0, 8).Messages
+	if len(after) != 2 || after[0].EnvelopeCID != first.EnvelopeCID ||
+		after[1].EnvelopeCID != second.EnvelopeCID || after[1].MessageBase64 != second.MessageBase64 {
+		t.Fatalf("post-rebind accepted feed does not contain the two exact changes in order: %+v", after)
+	}
+	entries, _ := reopened.PeerEntriesSince(0, 8)
+	if len(entries) != 2 || entries[0].EnvelopeCID != first.EnvelopeCID ||
+		entries[1].EnvelopeCID != second.EnvelopeCID || entries[1].RawBase64 != secondRaw {
+		t.Fatalf("post-rebind raw log does not contain exactly one copy of each envelope: %+v", entries)
+	}
+	t.Logf("accepted one exact copy of %s after same-endpoint and same-identity rebind", second.EnvelopeCID)
 }
 
 func TestHeadlessBrowserLateJoinRendersSharedText(t *testing.T) {
