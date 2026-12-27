@@ -124,6 +124,230 @@ func TestDTLSSendReturnsPeerReceipt(t *testing.T) {
 	}
 }
 
+// Intent: Observe receipt completion and the receiver close on a real DTLS
+// session without scheduling the application reads with sleeps. Source: DI-dirav.
+func TestDTLSReceiverWaitsForSenderClose(t *testing.T) {
+	sender, receiver := newDTLSReceiverWaitFixture(t, false)
+	deadline := receiver.expectWait(t)
+	if err := sender.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if closed := receiver.expectClose(t); !closed.Before(deadline) {
+		t.Fatal("sender close did not end the wait before the fallback")
+	}
+}
+
+func TestDTLSReceiverClosesAfterSilentSender(t *testing.T) {
+	_, receiver := newDTLSReceiverWaitFixture(t, false)
+	deadline := receiver.expectWait(t)
+	if closed := receiver.expectClose(t); closed.Before(deadline) {
+		t.Fatal("receiver closed while the sender was still open and the deadline had not expired")
+	}
+}
+
+func TestDTLSReceiverWaitEndsOnCancellation(t *testing.T) {
+	_, receiver := newDTLSReceiverWaitFixture(t, false)
+	deadline := receiver.expectWait(t)
+	receiver.cancel()
+	if closed := receiver.expectClose(t); !closed.Before(deadline) {
+		t.Fatal("cancellation did not end the wait before the fallback")
+	}
+}
+
+func TestDTLSReceiverSkipsWaitAfterReceiptWriteFailure(t *testing.T) {
+	_, receiver := newDTLSReceiverWaitFixture(t, true)
+	receiver.expectClose(t)
+	select {
+	case <-receiver.writeFailed:
+	default:
+		t.Fatal("fixture did not fail the receipt body write")
+	}
+	select {
+	case <-receiver.waitDeadline:
+		t.Fatal("receiver waited after a failed receipt body write")
+	default:
+	}
+}
+
+type dtlsReceiverWaitFixture struct {
+	cancel       context.CancelFunc
+	headerRead   chan struct{}
+	writeFailed  chan struct{}
+	waitDeadline chan dtlsReceiverWaitStart
+	closed       chan time.Time
+	failBody     bool
+}
+
+type dtlsReceiverWaitStart struct {
+	started      time.Time
+	deadline     time.Time
+	writes       int
+	bodyComplete bool
+}
+
+func (fixture *dtlsReceiverWaitFixture) expectWait(t *testing.T) time.Time {
+	t.Helper()
+	select {
+	case start := <-fixture.waitDeadline:
+		if start.writes != 2 || !start.bodyComplete {
+			t.Fatal("receiver started waiting before writing the complete receipt")
+		}
+		if budget := start.deadline.Sub(start.started); budget <= 0 || budget > time.Second {
+			t.Fatalf("receiver wait budget = %v, want at most one second", budget)
+		}
+		return start.deadline
+	case <-fixture.closed:
+		t.Fatal("receiver closed without waiting after a complete receipt")
+	case <-time.After(2 * time.Second):
+		t.Fatal("receiver did not start its sender-close wait")
+	}
+	return time.Time{}
+}
+
+func (fixture *dtlsReceiverWaitFixture) expectClose(t *testing.T) time.Time {
+	t.Helper()
+	select {
+	case closed := <-fixture.closed:
+		return closed
+	case <-time.After(2 * time.Second):
+		t.Fatal("receiver did not reach session close")
+	}
+	return time.Time{}
+}
+
+type dtlsReceiverWaitListener struct {
+	net.Listener
+	fixture *dtlsReceiverWaitFixture
+}
+
+func (listener dtlsReceiverWaitListener) Accept() (net.Conn, error) {
+	connection, err := listener.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &dtlsReceiverWaitConn{Conn: connection, fixture: listener.fixture}, nil
+}
+
+type dtlsReceiverWaitConn struct {
+	net.Conn
+	fixture      *dtlsReceiverWaitFixture
+	reads        int
+	writes       int
+	bodyComplete bool
+}
+
+func (connection *dtlsReceiverWaitConn) Read(data []byte) (int, error) {
+	n, err := connection.Conn.Read(data)
+	connection.reads++
+	if connection.reads == 1 && n == 4 && err == nil {
+		close(connection.fixture.headerRead)
+	}
+	return n, err
+}
+
+func (connection *dtlsReceiverWaitConn) Write(data []byte) (int, error) {
+	connection.writes++
+	if connection.fixture.failBody && connection.writes == 2 {
+		close(connection.fixture.writeFailed)
+		return 0, io.ErrShortWrite
+	}
+	n, err := connection.Conn.Write(data)
+	if connection.writes == 2 && err == nil && n == len(data) {
+		connection.bodyComplete = true
+	}
+	return n, err
+}
+
+func (connection *dtlsReceiverWaitConn) SetReadDeadline(deadline time.Time) error {
+	start := dtlsReceiverWaitStart{time.Now(), deadline, connection.writes, connection.bodyComplete}
+	if err := connection.Conn.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	connection.fixture.waitDeadline <- start
+	return nil
+}
+
+func (connection *dtlsReceiverWaitConn) Close() error {
+	connection.fixture.closed <- time.Now()
+	return connection.Conn.Close()
+}
+
+func newDTLSReceiverWaitFixture(t *testing.T, failBody bool) (net.Conn, *dtlsReceiverWaitFixture) {
+	t.Helper()
+	serverIdentity, _, _, err := NewDTLSIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientIdentity, _, _, err := NewDTLSIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := DTLSListen("127.0.0.1:0", serverIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	fixture := &dtlsReceiverWaitFixture{
+		cancel: cancel, headerRead: make(chan struct{}), writeFailed: make(chan struct{}),
+		waitDeadline: make(chan dtlsReceiverWaitStart, 1), closed: make(chan time.Time, 1), failBody: failBody,
+	}
+	served := make(chan error, 1)
+	go func() {
+		served <- DTLSServe(ctx, dtlsReceiverWaitListener{Listener: listener, fixture: fixture}, func(payload []byte) ([]byte, error) {
+			if string(payload) != "fictional change" {
+				return nil, fmt.Errorf("unexpected test payload %q", payload)
+			}
+			return []byte("accepted"), nil
+		})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-served:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("receiver fixture did not complete shutdown")
+		}
+	})
+	sender, err := DTLSDial(listener.Addr().String(), clientIdentity, serverIdentity.DER, serverIdentity.Fingerprint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := sender.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := sender.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	const payload = "fictional change"
+	if _, err := sender.Write([]byte{0, 0, 0, byte(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	// Observe the header at the peer before sending the body so an unrelated
+	// early request-body stall cannot satisfy these close-ordering tests.
+	select {
+	case <-fixture.headerRead:
+	case <-time.After(2 * time.Second):
+		t.Fatal("receiver did not read the request header")
+	}
+	if _, err := io.WriteString(sender, payload); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := readDTLSFrame(sender)
+	if failBody {
+		if len(receipt) != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("incomplete receipt = %q, error = %v, want EOF", receipt, err)
+		}
+	} else if err != nil || string(receipt) != "accepted" {
+		t.Fatalf("receipt = %q, error = %v, want accepted", receipt, err)
+	}
+	return sender, fixture
+}
+
 // Intent: Withhold a receipt on a live session so these tests exercise
 // a stalled exchange rather than the separate immediate EOF. Source: DI-bulur.
 func TestDTLSSendTimesOutWaitingForReceipt(t *testing.T) {

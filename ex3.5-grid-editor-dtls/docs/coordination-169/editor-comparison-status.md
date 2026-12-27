@@ -336,4 +336,147 @@ The focused command, `errcheck`, and diff check exited 0. The approved private w
 
 The reviewed DI-bulur delivery includes the passing focused transport, direct-peer lifecycle, and DI-mafan checks recorded above. The full-suite failures and immediate receipt EOF remain unresolved under DR-rubaj.
 
-Next: Review the remaining direct-DTLS qualification evidence under DR-rubaj.
+## Immediate direct-DTLS receipt EOF investigation
+
+This follow-up starts from `c43574f3c30eaf4b5ef81c4bdad0166bb1642bad` under [DR-rubaj](../../../DR/DR-rubaj-ex3-5-dtls-acceptance-proof-gap.md), with Go 1.24.13 and Pion DTLS v3.1.15. It uses a private Git archive, fictional `signed-envelope` and `accepted` strings, and OS-assigned UDP loopback ports. The smallest reproduction is the existing `TestDTLSSendReturnsPeerReceipt` in `transport`. The full suite and the browser/Neovim fixtures were not part of this investigation. The recorded DI-bulur and DI-mafan implementations and assertions were preserved.
+
+### Attempts and reproduction
+
+Compile the archived transport tests, then run the existing assertion in a fresh process for each attempt. `ROOT` is the approved private workspace. The diagnostic binary adds only a temporary `*_test.go` file to that archive.
+
+```sh
+git -C .. archive c43574f3 ex3.5-grid-editor-dtls |
+  tar -xf - --strip-components=1 -C "$ROOT/archive"
+cd "$ROOT/archive"
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" go test -c -o "$ROOT/bin/original.test" ./transport
+cd transport
+"$ROOT/bin/original.test" -test.run '^TestDTLSSendReturnsPeerReceipt$' \
+  -test.count=1 -test.v -test.timeout=12s
+# With the temporary trace fixture present, compile a separate transport binary.
+cd ..
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" go test -c -o "$ROOT/bin/traced.test" ./transport
+cd transport
+"$ROOT/bin/traced.test" -test.run "^TestDRRubajReceiptTrace$/^$MODE$" \
+  -test.count=1 -test.v -test.timeout=12s
+```
+
+Each series had 32 separate test processes. The trace used the production frame exchange and server handler, wrapped the connection to record read, write, and close calls, and classified inbound client datagrams by their outer record type without recording packet contents. `immediate_close` kept the original server close behavior. `wait_for_peer_close` was a test-only control that waited for sender closure after the receipt writes, for at most one second, before closing the receiver.
+
+| Series | Passed | Immediate receipt EOF | Five-second receipt-read deadline |
+| --- | ---: | ---: | ---: |
+| Untouched test | 21 | 7 (attempts 3, 5, 6, 7, 22, 23, 29) | 4 (2, 24, 27, 30) |
+| Traced immediate close | 24 | 6 (2, 3, 6, 8, 27, 29) | 2 (10, 23) |
+| Traced bounded wait for sender close | 32 | 0 | 0 |
+
+In both traced deadline failures, the receiver read the four-byte request header and stalled reading the request body. It made neither receipt write. The sender timed out after about five seconds. That path is distinct from the immediate EOF below.
+
+### Write, read, and close sequence
+
+In all six traced immediate EOFs, both server writes succeeded (four-byte receipt header and eight-byte body), the server began closing, and the client's UDP read layer saw two application-data datagrams and one alert. Each application reader got four header bytes and then zero body bytes with EOF. In traced attempt 2, using microseconds from test start:
+
+| Event | Time |
+| --- | ---: |
+| Receiver finished writing the receipt header | 6531 µs |
+| Receiver finished writing the receipt body | 6542 µs |
+| Receiver began closing | 6543 µs |
+| Sender received the two application datagrams | 6585 and 6591 µs |
+| Sender received the alert datagram | 6601 µs |
+| Sender's header read returned four bytes | 6638 µs |
+| Sender's body read returned zero bytes and EOF | 6640 µs |
+
+All 24 passing immediate-close attempts returned both reads, including 20 where the client UDP layer saw an alert. In passing attempt 1, the alert reached that layer at 2665 µs and the body read still returned eight bytes at 2714 µs. The alert's arrival alone therefore does not decide the outcome.
+
+In all 32 bounded-wait controls, the sender read the complete receipt and began closing before the receiver's wait returned EOF. In control attempt 1, the sender returned the complete receipt at 2438 µs, began closing at 2439 µs, and the receiver's wait returned EOF at 2542 µs. No control needed the one-second fallback. These samples establish ordering for the isolated fixture, not a resolution of the full-suite failures.
+
+### Likely cause and smallest proposal for review
+
+The receiver immediately closes after a successful receipt body write. In Pion v3.1.15, user close sends a close notification. The peer read loop handles the notification by signaling closure, and `Conn.Read` selects between that signal and its buffered application data. The trace supports a race between the receipt body becoming available and the sender's body read observing closure. The socket trace classifies the alert's outer type and shows that both application datagrams arrived. It does not instrument Pion's internal channel selection. A partial socket read, a failed server receipt write, and an immediate EOF after the complete socket delivery are separate observations.
+
+The smallest candidate is to let the sender finish reading the existing receipt and close first. After a successful receiver receipt write, wait for sender close with a short deadline, using the one-second control as the proposed starting bound. Close on peer input, timeout, error, or node cancellation. Preserve the existing immediate close on a failed receipt write, the DI-bulur shutdown barrier, the exact durable retry envelope, and the current wire format. This would require a decision under DR-rubaj before implementation. Require an isolated regression for sender-first ordering and a silent sender that reaches the fallback. Separately retest the five-second request-body stall and the full suite.
+
+The private `/tmp/jj169b-dtls-eof.vCwUmY1z` workspace was removed after its processes exited. Only this report changed in the original checkout.
+
+## DI-dirav bounded receiver wait
+
+JJ approved intake items 1–6 in [TE-zamot](../thought-experiments/TE-zamot-bounded-dtls-receiver-close.md). [DI-dirav](../../../TODO/TODO-ditaz-ex3-dtls-grid-editor.md#di-dirav) locks the receiver-side mitigation under DR-rubaj. The receiver starts a one-second read deadline after both receipt writes succeed, and the existing shutdown path can interrupt the wait. A failed receipt write skips the wait. The sender deadlines, wire format, and DI-bulur delivery and shutdown rules still apply.
+
+### Paired isolated receipt comparison
+
+Both revisions used the same Go and DTLS dependencies, fictional envelopes, and OS-assigned loopback ports. Each attempt ran in a fresh process, with the original receipt assertion and a separate passive trace test. The baseline was `c43574f3`. The candidate archive copied the scoped production and test diff over that baseline. The trace added only a temporary test observer to each archive, which logged read, write, close, and outer datagram type without packet contents. Traced attempts alternated baseline and candidate.
+
+```sh
+# From each private archive, before adding the temporary trace test:
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache/go" go test -c -o "$ROOT/bin/$SLOT-original.test" ./transport
+# Run in the archive transport directory; repeat 32 times in fresh processes.
+"$ROOT/bin/$SLOT-original.test" -test.run '^TestDTLSSendReturnsPeerReceipt$' \
+  -test.count=1 -test.v -test.timeout=12s
+# From each archive root after adding the same receipt_close_trace_test.go:
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache/go" go test -c -o "$ROOT/bin/$SLOT-trace.test" ./transport
+# Run in the archive transport directory; alternate SLOT for each of 32 pairs.
+"$ROOT/bin/$SLOT-trace.test" -test.run '^TestDRRubajReceiptCloseTrace$' \
+  -test.count=1 -test.v -test.timeout=12s
+```
+
+| Series | Complete receipt | Immediate EOF | Receipt-read deadline | Other failure |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline, original receipt test | 21 | 8 | 3 | 0 |
+| Candidate, original receipt test | 30 | 0 | 2 | 0 |
+| Baseline, passive trace | 28 | 4 | 0 | 0 |
+| Candidate, passive trace | 32 | 0 | 0 | 0 |
+
+Across all 64 candidate attempts, 62 returned a complete receipt, none returned immediate EOF, and two reached the receipt-read deadline. The full-suite failures are recorded separately below. DR-rubaj remains open.
+
+In all four baseline trace EOFs, the receiver wrote the full receipt but the sender read four header bytes and no body bytes. In baseline attempt 10, the receiver began closing at 1561 µs and the sender's body read returned EOF at 1653 µs. In every candidate trace, the sender read the complete receipt and began closing before the receiver began closing. In candidate attempt 1, the receiver finished its body write at 1671 µs and entered its wait at 1678 µs. The sender received the full receipt at 1703 µs, began closing at 1704 µs, and the receiver began closing at 1783 µs. The two original candidate deadline failures were attempts 3 and 5. Those untraced attempts report a receipt deadline and do not establish where the request stopped. The zero observed immediate EOFs support the mitigation in this comparison. Immediate EOF stays unresolved pending review.
+
+### Focused receiver-wait and control checks
+
+```sh
+go test ./transport ./service \
+  -run '^(TestDTLSReceiver(WaitsForSenderClose|ClosesAfterSilentSender|WaitEndsOnCancellation|SkipsWaitAfterReceiptWriteFailure)|TestDirectDTLSShutdownWaitsForUDPRelease)$' \
+  -count=1 -v -timeout=45s
+go test ./transport ./service \
+  -run '^(TestDTLSSend(TimesOut|Cancels)WaitingForReceipt|TestDirectDTLS(ReceiptTimeoutPreservesQueuedEnvelope|ShutdownWaitsForUDPRelease|RetriesAfterLossAndReceiverRestart))$' \
+  -count=1 -v -timeout=90s
+GRID_EDITOR_RECONNECT_PROOF=1 go test ./service \
+  -run '^(TestHeadlessBrowsers(ReplayOfflineEditsIntoAcceptedFeed|RecoverFromOlderSnapshotAfterRelayRestart)|TestPostSyncReturnsFirstLocalReceiptAcrossRetryAndRestart)$' \
+  -count=1 -v -timeout=90s
+```
+
+The new focused command exited 0. The complete-receipt test passed (0.02s), a silent sender reached the fallback (1.02s), cancellation during the wait passed (under 0.01s), and the failed body-write test passed (0.01s). The same-port restart case passed (0.01s).
+
+The initial DI-bulur control batch exited 1. The withheld-receipt fixture timed out before the receiver's accepted handler was reached. The receiver-waiting-after-receipt restart case also timed out reading the first receipt header. In both cases the receiver logged EOF while still reading the request, before the new wait could start. The existing cancellation, direct restart, and queued-envelope tests passed. All three DI-mafan controls passed with their existing assertions.
+
+The following individual reruns both exited 0. The receipt regression preserved the withheld, partial, and stalled-write assertions, and the restart regression passed all subtests including `receiver_waiting_after_receipt`.
+
+```sh
+go test ./transport -run '^TestDTLSSendTimesOutWaitingForReceipt$' -count=1 -v -timeout=45s
+go test ./service -run '^TestDirectDTLSShutdownWaitsForUDPRelease$' -count=1 -v -timeout=45s
+```
+
+The first full suite used `go test ./... -count=1 -v -timeout=120s` and exited 1. Browser-to-browser failed because Browser A's persisted snapshot still contained its original text after Browser B's edit. The new restart fixture again timed out before reading the first receipt header. The service package finished in 82.544s and the transport package passed in 16.035s. The new service fixture was then tightened to allow up to three attempts for a deadline before the first receipt header, using the same signed envelope. It still fails immediately for a receipt body failure and makes a single shutdown and rebind attempt after the complete receipt. The production receiver logic and paired comparison were unchanged by the fixture adjustment.
+
+```sh
+go test ./service -run '^TestDirectDTLSShutdownWaitsForUDPRelease$' -count=3 -v -timeout=45s
+go vet ./...
+errcheck ./...
+git diff --check
+```
+
+The adjusted restart fixture passed all three runs (0.02s, 0.02s, and 0.01s for the new case). Static and diff checks exited 0. The DI-mafan run used seven accepted records matching both Chrome documents and independently replayed text. After restart both browsers started at cursor 17 and recovered the four later accepted changes. The receipt deduplication control also passed.
+
+### Final full suite
+
+`go test ./... -count=1 -v -timeout=120s` exited 1 on the final diff. The new `receiver_waiting_after_receipt` case passed in the full run. The unsuccessful results were:
+
+| Fixture | Result |
+| --- | --- |
+| `TestHeadlessBrowserOpensImportedDocumentAfterDirectDTLSDelivery` | One of two expected sync records (16.70s). |
+| `TestHeadlessBrowserEditorsConvergeThroughDirectDTLS` | Browser A's persisted snapshot retained its original text after the expected Browser B edit (29.22s). |
+| `TestDirectDTLSShutdownWaitsForUDPRelease/deadline_during_shutdown` | The pre-existing accepted handler did not enter (5.01s). |
+| `TestDirectDTLSPersistentQueueSkipsBlockedEnvelopeAndRetriesAfterRestart` | Timed out waiting for two synchronized messages (5.06s). |
+
+The service package hit its 120-second test budget (120.044s) while `TestBrowserAndNeovimNodesConvergeThroughDirectDTLS` was one second into its run. The transport package passed in 16.047s. These failures are recorded separately from the paired mitigated receipt EOF observations. Both remain subject to review under DR-rubaj.
+
+The private `/tmp/jj169b-dtls-zamot.c3aODrEl` root and its archive copies, temporary tracing fixtures, binaries, logs, and test state were removed after the test processes exited.
+
+Next: Review the remaining receipt deadlines and full-suite failures under DR-rubaj.

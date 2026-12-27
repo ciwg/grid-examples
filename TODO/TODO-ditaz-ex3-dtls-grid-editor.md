@@ -161,6 +161,17 @@
 - Constraints: Preserve exact pending envelope bytes and CID, current causal eligibility and retry cadence, durable ledger format, wire framing, signed admission, and DI-mafan regression assertions. Only the full existing accepted receipt clears the matching pending entry. If release cannot be confirmed, report failure and do not start a replacement. Immediate receipt EOF remains open under DR-rubaj, and individual results must be recorded separately from the full suite.
 - Affects: The exact paths, names, test requirements, and one private /tmp/jj169b-dtls-fufol.* runtime root specified by intake 1–6 in [TE-fufol](../ex3.5-grid-editor-dtls/docs/thought-experiments/TE-fufol-bounded-dtls-receipts-and-shutdown.md).
 
+### DI-dirav
+
+- ID: DI-dirav
+- Date: 2026-12-26 16:19:46
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Lock TE-zamot Alternative 2 and intake items 1–6 under DR-rubaj for TODO ditaz.2 and ditaz.3. After a complete receipt write, the receiver waits for the sender to close, for at most one second and subject to earlier node cancellation. A failed receipt write skips the wait.
+- Intent: Mitigate the observed close-ordering race without changing the receipt or requiring a new wire acknowledgment.
+- Constraints: Preserve the one-request session, signed-envelope admission, DI-bulur sender deadlines, retry ordering and shutdown barrier, and DI-mafan assertions. Extra application data is not processed as a new request. Immediate EOF remains open until the comparison is reviewed. Report focused, paired, and full-suite outcomes separately under DR-rubaj.
+- Affects: Paths, names, acceptance tests and the one private /tmp/jj169b-dtls-zamot.* verification root approved in [TE-zamot](../ex3.5-grid-editor-dtls/docs/thought-experiments/TE-zamot-bounded-dtls-receiver-close.md).
+
 ## Work items
 
 - [ ] ditaz.1 Copy Ex3 into the approved experimental directory.

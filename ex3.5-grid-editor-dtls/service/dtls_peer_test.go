@@ -3,8 +3,11 @@ package service_test
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -387,6 +390,114 @@ func TestDirectDTLSShutdownWaitsForUDPRelease(t *testing.T) {
 		replacement, err := app.StartDTLSPeerDelivery(restartContext, service.DTLSPeerConfig{ListenEndpoint: node.Endpoint})
 		if err != nil {
 			t.Fatalf("rebind after confirmed shutdown: %v", err)
+		}
+		cancelRestart()
+		waitForDTLSPeerShutdown(t, replacement)
+	})
+	t.Run("receiver waiting after receipt", func(t *testing.T) {
+		root := t.TempDir()
+		app := newLifecycleApp(t, root)
+		sender := newLifecycleApp(t, t.TempDir())
+		record, err := sender.PostSync("receipt-restart", "alice", "", "AQ==", "browser", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages, _ := sender.PeerMessagesSince(record.Offset, 1)
+		if len(messages) != 1 {
+			t.Fatal("fixture did not persist the first envelope")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		node, err := app.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: "127.0.0.1:0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		connect := func() (_ net.Conn, headerTimedOut bool, err error) {
+			connection, err := transport.DTLSDial(node.Endpoint, clientIdentity, node.Identity.DER, node.Identity.Fingerprint)
+			if err != nil {
+				return nil, false, err
+			}
+			defer func() {
+				if err != nil {
+					err = errors.Join(err, connection.Close())
+				}
+			}()
+			if err := connection.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				return nil, false, err
+			}
+			var length [4]byte
+			binary.BigEndian.PutUint32(length[:], uint32(len(messages[0])))
+			if _, err := connection.Write(length[:]); err != nil {
+				return nil, false, err
+			}
+			if _, err := io.WriteString(connection, messages[0]); err != nil {
+				return nil, false, err
+			}
+			if _, err := io.ReadFull(connection, length[:]); err != nil {
+				var timeout net.Error
+				return nil, errors.As(err, &timeout) && timeout.Timeout(), err
+			}
+			var receipt [len("accepted")]byte
+			if binary.BigEndian.Uint32(length[:]) != uint32(len(receipt)) {
+				return nil, false, fmt.Errorf("unexpected receipt length: %d", binary.BigEndian.Uint32(length[:]))
+			}
+			if _, err := io.ReadFull(connection, receipt[:]); err != nil || string(receipt[:]) != "accepted" {
+				return nil, false, fmt.Errorf("receipt = %q, error = %v", receipt, err)
+			}
+			return connection, false, nil
+		}
+		// Intent: Retry only the known pre-receipt fixture deadline. A body
+		// failure or any failure after receipt still fails this test on its
+		// first attempt. Source: DI-dirav.
+		var connection net.Conn
+		for attempt := 1; attempt <= 3; attempt++ {
+			var headerTimedOut bool
+			connection, headerTimedOut, err = connect()
+			if err == nil {
+				break
+			}
+			if !headerTimedOut || attempt == 3 {
+				t.Fatalf("establish sender waiting after receipt: %v", err)
+			}
+			t.Logf("setup attempt %d timed out before the receipt header: %v", attempt, err)
+		}
+		defer func() {
+			if err := connection.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+
+		// Intent: Stop after the complete receipt while the sender remains
+		// connected, then require confirmed release before rebind. Source: DI-dirav.
+		cancel()
+		shutdown, stopShutdown := context.WithTimeout(context.Background(), 750*time.Millisecond)
+		err = node.WaitForShutdown(shutdown)
+		stopShutdown()
+		if err != nil {
+			t.Fatalf("shutdown did not interrupt the receiver wait: %v", err)
+		}
+		reopened := newLifecycleApp(t, root)
+		restartContext, cancelRestart := context.WithCancel(context.Background())
+		defer cancelRestart()
+		replacement, err := reopened.StartDTLSPeerDelivery(restartContext, service.DTLSPeerConfig{ListenEndpoint: node.Endpoint})
+		if err != nil {
+			t.Fatalf("rebind after confirmed shutdown: %v", err)
+		}
+		next, err := sender.PostSync("receipt-restart", "alice", "", "Ag==", "browser", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages, _ = sender.PeerMessagesSince(next.Offset, 1)
+		if len(messages) != 1 {
+			t.Fatal("fixture did not persist the second envelope")
+		}
+		response, err := transport.DTLSSend(node.Endpoint, clientIdentity, replacement.Identity.DER, replacement.Identity.Fingerprint, []byte(messages[0]))
+		if err != nil || string(response) != "accepted" {
+			t.Fatalf("send after restart: receipt=%q error=%v", response, err)
+		}
+		accepted := reopened.SyncFeed("receipt-restart", 0, 4).Messages
+		if len(accepted) != 2 || accepted[0].EnvelopeCID != record.EnvelopeCID || accepted[1].EnvelopeCID != next.EnvelopeCID {
+			t.Fatalf("unexpected accepted changes after rebind: %+v", accepted)
 		}
 		cancelRestart()
 		waitForDTLSPeerShutdown(t, replacement)

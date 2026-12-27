@@ -14,6 +14,7 @@ import (
 
 const maxDTLSMessageBytes = 1 << 20
 const dtlsExchangeTimeout = 5 * time.Second
+const dtlsReceiverCloseWait = time.Second
 
 // DTLSMessageHandler consumes one complete direct-peer message and returns a
 // receipt. Intent: Make direct document delivery observable and acknowledgeable
@@ -78,8 +79,8 @@ func serveDTLSSession(ctx context.Context, listenerClosed <-chan struct{}, conne
 		<-listenerClosed
 		closeConnection()
 	})
-	if ctx.Err() == nil {
-		handleDTLSConnection(connection, handler)
+	if ctx.Err() == nil && handleDTLSConnection(connection, handler) {
+		waitForDTLSSenderClose(ctx, connection)
 	}
 	if !stop() || ctx.Err() != nil {
 		<-listenerClosed
@@ -135,11 +136,11 @@ func exchangeDTLSFrames(ctx context.Context, connection net.Conn, payload []byte
 	return receipt, nil
 }
 
-func handleDTLSConnection(connection net.Conn, handler DTLSMessageHandler) {
+func handleDTLSConnection(connection net.Conn, handler DTLSMessageHandler) bool {
 	payload, err := readDTLSFrame(connection)
 	if err != nil {
 		log.Printf("grid dtls peer receive frame: %v", err)
-		return
+		return false
 	}
 	receipt, err := handler(payload)
 	if err != nil {
@@ -147,7 +148,36 @@ func handleDTLSConnection(connection net.Conn, handler DTLSMessageHandler) {
 	}
 	if err := writeDTLSFrame(connection, receipt); err != nil {
 		log.Printf("grid dtls peer write receipt: %v", err)
+		return false
 	}
+	return true
+}
+
+// Intent: Give the sender a chance to drain the complete receipt before the
+// receiver closes. A silent sender cannot hold the session beyond this
+// deadline, and the existing shutdown callback interrupts the read on
+// cancellation. Source: DI-dirav.
+func waitForDTLSSenderClose(ctx context.Context, connection net.Conn) {
+	if ctx.Err() != nil {
+		return
+	}
+	if err := connection.SetReadDeadline(time.Now().Add(dtlsReceiverCloseWait)); err != nil {
+		log.Printf("grid dtls peer set sender close deadline: %v", err)
+		return
+	}
+	var extra [1]byte
+	n, err := connection.Read(extra[:])
+	if ctx.Err() != nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return
+	}
+	if err != nil {
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			log.Printf("grid dtls peer wait for sender close: %v", err)
+		}
+		return
+	}
+	log.Printf("grid dtls peer unexpected data after receipt: %d bytes", n)
 }
 
 func writeDTLSFrame(writer io.Writer, payload []byte) error {
