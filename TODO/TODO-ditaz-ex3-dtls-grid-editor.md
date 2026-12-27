@@ -172,11 +172,31 @@
 - Constraints: Preserve the one-request session, signed-envelope admission, DI-bulur sender deadlines, retry ordering and shutdown barrier, and DI-mafan assertions. Extra application data is not processed as a new request. Immediate EOF remains open until the comparison is reviewed. Report focused, paired, and full-suite outcomes separately under DR-rubaj.
 - Affects: Paths, names, acceptance tests and the one private /tmp/jj169b-dtls-zamot.* verification root approved in [TE-zamot](../ex3.5-grid-editor-dtls/docs/thought-experiments/TE-zamot-bounded-dtls-receiver-close.md).
 
+
+### DI-pataz
+
+- ID: DI-pataz
+- Date: 2026-12-27 01:19:43 UTC
+- Author: jj@thesalleys.com (JJ)
+- Status: active
+- Decision: Add the test-only `TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart` and `runNeovimRecoveryNode` in `ex3.5-grid-editor-dtls/service/browser_startup_test.go` under DR-rubaj and TODO ditaz.3.
+- Intent: Establish whether a stale node A snapshot and its durable accepted suffix recover the complete mixed-editor document after a cold restart.
+- Constraints: Match the Neovim acceptance by envelope CID and exact change bytes and preserve its node A offset on restart. Replay from the saved snapshot cursor inclusive and compare the reconstructed text and Automerge heads against full-feed replay. Keep node B offline and old browsers closed. Report snapshot freshness, durable replay, and fresh-profile rendering separately. Preserve the existing acceptance assertions and DI-mafan, DI-bulur, and DI-dirav. No product-code or dependency changes.
+- Affects: The approved test file and one private `/tmp/jj169b-nvim-browser-recovery.*` runtime root for a single isolated test run with fictional content, OS-assigned loopback ports, and verified cleanup. Evidence belongs in `ex3.5-grid-editor-dtls/docs/coordination-169/editor-comparison-status.md`.
+
 ## Work items
 
-- [ ] ditaz.1 Copy Ex3 into the approved experimental directory.
+- [x] ditaz.1 Copy Ex3 into the approved experimental directory.
+  Evidence: `14ee434` introduced the Ex3.5 tree under DI-ditaz.
 - [ ] ditaz.2 Replace remote WebSocket live carriage with raw DTLS/UDP while
-  preserving loopback browser bridge behavior.
+  preserving loopback browser bridge behavior. DI-pirov defines the current
+  topology. [DR-rubaj](../DR/DR-rubaj-ex3-5-dtls-acceptance-proof-gap.md)
+  tracks the remaining acceptance evidence.
 - [ ] ditaz.3 Add deterministic DTLS transport and full-feature parity tests.
-- [ ] ditaz.4 Document configuration, trust boundaries, recovery behavior, and
-  verification commands.
+  Current failures remain open under DR-rubaj. See the
+  [coordination report](../ex3.5-grid-editor-dtls/docs/coordination-169/editor-comparison-status.md).
+- [x] ditaz.4 Document configuration, trust boundaries, recovery behavior, and
+  verification commands. See the
+  [README](../ex3.5-grid-editor-dtls/README.md),
+  [architecture guide](../ex3.5-grid-editor-dtls/docs/architecture.md), and
+  [test guide](../ex3.5-grid-editor-dtls/docs/testing.md) for DI-pirov.

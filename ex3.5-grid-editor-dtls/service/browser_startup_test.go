@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
+	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/crdt"
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/service"
 	"github.com/computerscienceiscool/grid-examples/ex3.5-grid-editor-dtls/transport"
 )
@@ -640,6 +642,206 @@ func TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS(t *testing.T) {
 	defer serverAFinal.Close()
 	if dom := runHeadlessBrowser(t, chromePath, serverAFinal.URL, "real-browser-neovim-dtls"); !strings.Contains(dom, textFromNeovim) {
 		t.Fatalf("browser did not render Neovim's direct-DTLS edit\n%s", dom)
+	}
+}
+
+func TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart(t *testing.T) {
+	const documentID = "real-browser-neovim-restart"
+	const initialText = "browser to neovim before restart"
+	const finalText = "neovim to browser after restart"
+	const restartRootEnv = "GRID_EDITOR_NVIM_RECOVERY_NODE_ROOT"
+	if root := os.Getenv(restartRootEnv); root != "" {
+		runNeovimRecoveryNode(t, root, documentID)
+		return
+	}
+	chromePath, err := exec.LookPath("google-chrome")
+	if err != nil {
+		t.Skip("google-chrome not available")
+	}
+	repo := repoRoot(t)
+	rootA, rootB := filepath.Join(t.TempDir(), "node-a"), filepath.Join(t.TempDir(), "node-b")
+	appA, appB := newLifecycleApp(t, rootA), newLifecycleApp(t, rootB)
+	endpointA, endpointB := freeUDPAddress(t), freeUDPAddress(t)
+	peerInvite := func(root, endpoint string) service.DTLSPeerInvite {
+		t.Helper()
+		identity, err := transport.LoadOrCreateDTLSIdentity(filepath.Join(root, "dtls", "certificate.pem"), filepath.Join(root, "dtls", "private-key.pem"))
+		if err != nil {
+			t.Fatalf("load identity for %s: %v", endpoint, err)
+		}
+		return service.DTLSPeerInvite{
+			Endpoint: endpoint, CertificateBase64: base64.StdEncoding.EncodeToString(identity.DER), CertificateFingerprint: identity.Fingerprint,
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	nodeA, err := appA.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: endpointA, Peers: []service.DTLSPeerInvite{peerInvite(rootB, endpointB)}})
+	if err != nil {
+		t.Fatalf("start node A: %v", err)
+	}
+	nodeB, err := appB.StartDTLSPeerDelivery(ctx, service.DTLSPeerConfig{ListenEndpoint: endpointB, Peers: []service.DTLSPeerInvite{peerInvite(rootA, endpointA)}})
+	if err != nil {
+		t.Fatalf("start node B: %v", err)
+	}
+	serverA := newBrowserProbeServer(t, appA, browserProbeOptions{editorText: initialText, participantID: "browser-alice"})
+	defer serverA.Close()
+	serverB := newBrowserProbeServer(t, appB)
+	defer serverB.Close()
+	sidecar := startJSONProcess(t, repo, "node", filepath.Join(repo, "cmd", "grid-nvim-sidecar", "helper.bundle.cjs"), "--relay", serverB.URL)
+	defer sidecar.Close()
+	sidecar.WaitForType(t, "info")
+	sidecar.Send(t, map[string]any{"type": "connect", "relay_url": serverB.URL, "participant_id": "nvim-b"})
+	sidecar.WaitForType(t, "connected")
+	sidecar.Send(t, map[string]any{"type": "open", "doc_id": documentID})
+	sidecar.WaitForType(t, "opened")
+	runHeadlessBrowserSnapshot(t, chromePath, serverA.URL, documentID)
+	waitForPersistedBrowserText(t, appA, documentID, initialText)
+	sidecar.WaitForMessage(t, func(message map[string]any) bool {
+		return stringField(t, message, "type") == "changed" && stringField(t, message, "content") == initialText
+	})
+	saved := appA.State(documentID)
+
+	// Intent: Keep A's original browser closed and identify the return edit by
+	// its accepted envelope before testing recovery from the older snapshot. Source: DI-pataz.
+	sidecar.Send(t, map[string]any{"type": "set_text", "content": finalText})
+	posted := sidecar.WaitForType(t, "sync-posted")
+	record, ok := posted["record"].(map[string]any)
+	if !ok {
+		t.Fatalf("sidecar acceptance did not contain a record: %v", posted)
+	}
+	envelopeCID := stringField(t, record, "envelope_cid")
+	changeBase64 := stringField(t, record, "message_base64")
+	if envelopeCID == "" || changeBase64 == "" {
+		t.Fatal("sidecar acceptance is missing the envelope CID or change bytes")
+	}
+	waitForBrowserSyncMessageCount(t, appA, documentID, 2)
+	accepted := func(t *testing.T, records []crdt.SyncRecord) crdt.SyncRecord {
+		t.Helper()
+		var match crdt.SyncRecord
+		count := 0
+		for _, record := range records {
+			if record.EnvelopeCID == envelopeCID {
+				match = record
+				count++
+			}
+		}
+		if count != 1 || match.MessageBase64 != changeBase64 {
+			t.Fatalf("accepted envelope %s: found %d matching CIDs, same change bytes=%t", envelopeCID, count, match.MessageBase64 == changeBase64)
+		}
+		return match
+	}
+	accepted(t, appB.SyncFeed(documentID, 0, 64).Messages)
+	acceptedA := accepted(t, appA.SyncFeed(documentID, saved.SnapshotOffset, 64).Messages)
+
+	sidecar.Close()
+	serverA.Close()
+	serverB.Close()
+	cancel()
+	waitForDTLSPeerShutdown(t, nodeA)
+	waitForDTLSPeerShutdown(t, nodeB)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate Go test executable: %v", err)
+	}
+	t.Setenv(restartRootEnv, rootA)
+	restarted := startJSONProcess(t, repo, executable, "-test.run", "^TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart$")
+	defer restarted.Close()
+	message := restarted.WaitForType(t, "reopened")
+	encoded, err := json.Marshal(message)
+	if err != nil {
+		t.Fatalf("encode restarted node evidence: %v", err)
+	}
+	var recovered struct {
+		URL    string
+		State  service.RelayState
+		Feed   []crdt.SyncRecord
+		Suffix []crdt.SyncRecord
+	}
+	if err := json.Unmarshal(encoded, &recovered); err != nil {
+		t.Fatalf("decode restarted node evidence: %v", err)
+	}
+
+	t.Run("snapshot_freshness", func(t *testing.T) {
+		text, err := base64.StdEncoding.DecodeString(recovered.State.TextBase64)
+		if err != nil {
+			t.Fatalf("decode saved text: %v", err)
+		}
+		if !recovered.State.SnapshotPresent || string(text) != initialText ||
+			recovered.State.SnapshotOffset != saved.SnapshotOffset || recovered.State.ReplicaBase64 != saved.ReplicaBase64 {
+			t.Fatalf("older snapshot not reproduced: cursor %d, text %q", recovered.State.SnapshotOffset, text)
+		}
+		t.Logf("snapshot is stale at cursor %d: %q", recovered.State.SnapshotOffset, text)
+	})
+	t.Run("durable_replay", func(t *testing.T) {
+		for _, records := range [][]crdt.SyncRecord{recovered.Feed, recovered.Suffix} {
+			if match := accepted(t, records); match.Offset != acceptedA.Offset {
+				t.Fatalf("accepted envelope %s moved from offset %d to %d", envelopeCID, acceptedA.Offset, match.Offset)
+			}
+		}
+		// Intent: Compare the saved replica and its durable suffix with an independent
+		// full-feed replay before any browser can refresh A's snapshot. Source: DI-pataz.
+		command := exec.Command("node", "-e", `
+const Automerge = require("@automerge/automerge");
+const { State, Feed, Suffix } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+function replay(replica, records) {
+  let doc = Automerge.load(Buffer.from(replica, "base64"));
+  for (const record of records) {
+    [doc] = Automerge.applyChanges(doc, [Buffer.from(record.message_base64, "base64")]);
+  }
+  return { text: doc.content?.toString() || "", heads: Automerge.getHeads(doc).sort() };
+}
+const expected = replay(process.argv[1], Feed);
+const recovered = replay(State.replica_base64, Suffix);
+if (expected.text !== process.argv[2] || JSON.stringify(recovered) !== JSON.stringify(expected)) {
+  throw new Error(JSON.stringify({ expected, recovered }));
+}
+process.stdout.write(recovered.text);`, emptyReplicaBase64, finalText)
+		command.Dir = filepath.Join(repo, "web")
+		command.Stdin = bytes.NewReader(encoded)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("replay accepted records from disk: %v: %s", err, output)
+		}
+		t.Logf("snapshot cursor %d plus %d accepted records recovered %q; exact Neovim envelope %s retained at offset %d",
+			recovered.State.SnapshotOffset, len(recovered.Suffix), output, envelopeCID, acceptedA.Offset)
+	})
+	t.Run("fresh_browser_rendering", func(t *testing.T) {
+		snapshot := runHeadlessBrowserSnapshot(t, chromePath, recovered.URL, documentID)
+		if snapshot.EditorText != finalText {
+			t.Fatalf("fresh browser text = %q, want %q", snapshot.EditorText, finalText)
+		}
+		t.Logf("fresh browser rendered %q with node B offline", snapshot.EditorText)
+	})
+}
+
+func runNeovimRecoveryNode(t *testing.T, root, documentID string) {
+	t.Helper()
+	app := newLifecycleApp(t, root)
+	server := newBrowserProbeServer(t, app, browserProbeOptions{participantID: "browser-reopened"})
+	defer server.Close()
+	state := app.State(documentID)
+	readFeed := func(cursor uint64) []crdt.SyncRecord {
+		var records []crdt.SyncRecord
+		for {
+			// Intent: Use the snapshot's inclusive next-record cursor and check
+			// pagination rather than relying on consecutive global offsets. Source: DI-pataz.
+			page := app.SyncFeed(documentID, cursor, 1)
+			if len(page.Messages) == 0 {
+				return records
+			}
+			records = append(records, page.Messages...)
+			if page.NextOffset <= cursor {
+				t.Fatalf("durable feed cursor did not advance: %d -> %d", cursor, page.NextOffset)
+			}
+			cursor = page.NextOffset
+		}
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"type": "reopened", "URL": server.URL, "State": state, "Feed": readFeed(0), "Suffix": readFeed(state.SnapshotOffset),
+	}); err != nil {
+		t.Fatalf("send restarted node evidence: %v", err)
+	}
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		t.Fatalf("wait for recovery test to close: %v", err)
 	}
 }
 

@@ -479,4 +479,210 @@ The service package hit its 120-second test budget (120.044s) while `TestBrowser
 
 The private `/tmp/jj169b-dtls-zamot.c3aODrEl` root and its archive copies, temporary tracing fixtures, binaries, logs, and test state were removed after the test processes exited.
 
-Next: Review the remaining receipt deadlines and full-suite failures under DR-rubaj.
+## Request-body stall at `8dc24c9b`
+
+The isolated read/write trace used the committed DI-dirav revision `8dc24c9b8693987d8d16a0e4da94af6f7085789c`, fictional payloads, and OS-assigned loopback ports. A temporary observer in an archive wrapped the real DTLS connection and existing exchange and receiver functions. It recorded application I/O boundaries and close events without packet contents. The checked-in transport and assertions were unchanged. Each valid series stopped after one pass and one receipt deadline. Initial invocations rejected an invalid test-binary flag before running any tests and were excluded.
+
+```sh
+# From the private archive root, before adding the temporary observer:
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" go test -c -o "$ROOT/bin/original.test" ./transport
+# After adding receipt_deadline_trace_test.go to the archive only:
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" go test -c -o "$ROOT/bin/traced.test" ./transport
+# From the archived transport directory, use one fresh process per attempt:
+"$ROOT/bin/original.test" -test.run '^TestDTLSSendReturnsPeerReceipt$' \
+  -test.count=1 -test.v -test.timeout=12s
+"$ROOT/bin/traced.test" -test.run '^TestDRRubajReceiptDeadlineTrace$' \
+  -test.count=1 -test.v -test.timeout=12s
+```
+
+| Series | Complete receipt | Receipt-read deadline | Immediate EOF |
+| --- | ---: | ---: | ---: |
+| Original assertion | 14 | 1 (attempt 15) | 0 |
+| Passive application trace | 1 (attempt 2) | 1 (attempt 1) | 0 |
+
+| Operation | Passing trace | Deadline trace |
+| --- | --- | --- |
+| Sender finished writing request header and body | 4 bytes at 2776 µs, 15 at 2790 µs | 4 bytes at 1566 µs, 15 at 1577 µs |
+| Receiver read the request | Header at 2822 µs, body at 2823 µs | Header at 1833 µs. The body read returned zero bytes and EOF only after shutdown at 5005636 µs. |
+| Receiver entered the handler and wrote the receipt | Handler entered at 2823 µs, then wrote the four-byte header and eight-byte body | Handler did not run and no receipt write started |
+| Sender's receipt read | Both portions returned successfully by 2886 µs | Zero bytes on the receipt-header read at 5005322 µs with a deadline |
+
+This deadline was a stalled receiver request-body read. It occurred before the application handler and before DI-dirav's post-receipt wait could run. The trace establishes what each application's DTLS connection returned. It does not establish whether the body datagram reached the receiver socket or, if it arrived, why the DTLS library did not deliver the bytes. The immediate receipt EOF and full-suite failures remain separate under DR-rubaj.
+
+The smallest next investigation is to repeat this same fixture with passive receiver-side datagram-arrival and handshake-completion timestamps, logging only packet type, byte count, and event timing. Compare one pass and one body stall to distinguish a missing receive at the receiver socket from data that arrives but is not delivered to the application. Keep the existing framing, deadlines, and handshake behavior during that comparison.
+
+The approved private workspace `/tmp/jj169b-dtls-deadline.JICHiekY` was removed after the test processes exited. Only this report changed in the original checkout.
+
+## Receiver-side observation at `8dc24c9b`
+
+This follow-up uses the same fictional request and isolated loopback fixture at `8dc24c9b`. The temporary build used a Go overlay over three pinned Pion DTLS v3.1.15 source files. The observer recorded metadata in memory at the UDP read return, immediately before and after the receiver's handshake-complete state transition, and on the existing application-data queue branches. The archived test recorded application reads and writes and the exchange result. No packet contents were logged. Production sources, dependency files, protocol behavior, and deadlines were preserved.
+
+```sh
+# From the private archive after adding the test-only observer and overlay:
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" \
+  go test -overlay="$ROOT/overlay.json" -c -o "$ROOT/bin/arrival.test" ./transport
+# From the archived transport directory, one process per attempt:
+"$ROOT/bin/arrival.test" -test.run '^TestDRRubajReceiverArrivalObserver$' \
+  -test.count=1 -test.v -test.timeout=12s
+```
+
+Attempts 1–7 passed. Attempt 8 reached the receipt-read deadline, completing the planned comparison. Times below are microseconds from the start of each attempt. The UDP observations measure return from the receiver socket's read call. They do not stand in for a successful DTLS application read.
+
+| Event | Passing attempt 1 | Deadline attempt 8 |
+| --- | --- | --- |
+| Sender handshake method returned | 12781 µs | 3835 µs |
+| Receiver socket returned the header and body datagrams | 41 bytes at 12862 µs, 52 bytes at 12865 µs | 41 bytes at 3916 µs, 52 bytes at 3918 µs |
+| Receiver handshake completion | Between the two markers at 12744 µs | Between the markers at 3955 µs and 3956 µs |
+| DTLS queue decision | Queued the 4-byte header and 15-byte body after handshake completion | Queued the 4-byte header at 3925 µs. The pre-completion queue branch did not enqueue the 15-byte body at 3927 µs. |
+| Receiver application reads | Returned the header and body at 12874 µs. The handler ran and both receipt writes succeeded. | Returned the header at 3958 µs, began the body read at 3959 µs, then returned zero bytes with EOF at 5007690 µs after the sender closed. The handler never ran. |
+| Sender result | Both receipt reads completed by 12909 µs. | The receipt-header read returned zero bytes and a deadline at 5007482 µs. |
+
+In the observed deadline, the receiver's UDP read returned the body datagram 37 µs before the lower-bound handshake-completion marker. The library recognized its 15-byte application payload and took the non-enqueue branch while the preceding header was already queued. The body reached the socket and the DTLS library, but never reached the receiver's application read. In the passing attempt both datagrams arrived after the transition and both application reads completed. This explains the captured request-body stall. Immediate receipt EOF and the recorded full-suite failures remain separate.
+
+The smallest proposed follow-up is a deterministic, test-only reproduction of two application records reaching the receiver before handshake completion, plus a control where both arrive afterward. The regression should require eventual delivery of both records once the handshake completes while preserving handshake progress. Use that fixture to evaluate a supported Pion fix before selecting any receiver or sender behavior change. DR-rubaj stays open.
+
+The approved private workspace `/tmp/jj169b-dtls-arrival.HM0vuzzQ` and its overlay, archive, binaries, and logs were removed after testing. Only this report changed in the original checkout.
+
+## Deterministic two-record fixture on Pion v3.1.15
+
+The isolated archive was `8dc24c9b` with the production Pion pin `v3.1.15`. A test-only Go overlay paused publication of the server's handshake completion after its handshake state machine finished and sent its final flight. The ordinary client handshake returned and the ordinary frame writer sent the four-byte header and fifteen-byte fictional body. The early fixture released the server barrier after observing both existing queue decisions. The control sent the same records after the server handshake returned. No handshake validation, wire framing, deadlines, production code, or dependency pin changed.
+
+```sh
+# From the private archive with the test-only fixture and overlay:
+TMPDIR="$ROOT/t" GOCACHE="$ROOT/cache" \
+  go test -overlay="$ROOT/overlay.json" -c -o "$ROOT/bin/early-records.test" ./transport
+# From archived transport/, run each mode in five fresh processes:
+EARLY_RECORDS_MODE=early "$ROOT/bin/early-records.test" \
+  -test.run '^TestDRRubajDeterministicEarlyRecords$' -test.count=1 -test.v -test.timeout=14s
+EARLY_RECORDS_MODE=after "$ROOT/bin/early-records.test" \
+  -test.run '^TestDRRubajDeterministicEarlyRecords$' -test.count=1 -test.v -test.timeout=14s
+```
+
+| Fixture | Handshake completed | Exact application delivery |
+| --- | ---: | --- |
+| Both records before receiver completion | 5/5 | 0/5 passed. All five delivered the header once. The body was discarded and the next application read timed out. |
+| Both records after receiver completion | 5/5 | 5/5 passed. The application read header then body, once each, and observed no third record before the read deadline. |
+
+In early attempt 1, the receiver's UDP reads returned at 2225 µs and 2229 µs. The header entered the pre-completion queue at 2248 µs and the body did not enter it at 2251 µs. Publication resumed at 2308 µs. The receiver's handshake returned at 2310 µs and the header reached the application at 2326 µs. The body read reached its deadline. In after-handshake attempt 1, the receiver's handshake returned at 8356 µs. The socket reads followed at 8439 µs and 8442 µs, and the application returned the full records at 8451 µs and 8452 µs. This confirms the report's request-body loss on the pinned revision with a successful handshake in both modes.
+
+### Supported options for review
+
+- Evaluate **Pion v3.1.16** first. It is a same-major upstream release that lists the DTLS 1.2 application-data handling change and a separate change for delivery around receiver close. Use the fixture to verify ordered, exact-once delivery and handshake progress before deciding whether to change the pin. [Pion v3.1.16 release](https://github.com/pion/dtls/releases/tag/v3.1.16)
+- Consider a **Pion v4 migration** separately if the project needs that major version. Pion v4.0.3 lists the DTLS 1.2 change. A controlled compatibility comparison should explicitly select DTLS 1.2 because the newer major version prefers DTLS 1.3 by default. [Pion v4.0.3 release](https://github.com/pion/dtls/releases/tag/v4.0.3) · [Pion protocol version guidance](https://github.com/pion/dtls)
+
+Pion links the same final-transition regression to its upstream fix. A candidate fixture should verify sender completion and both datagrams reaching the receiver during the held interval, then release the barrier without assuming the candidate library will process those records before it publishes handshake completion. Preserve the application-level ordered, exact-once assertion in both modes. Candidate dependencies were not downloaded or tested in this step. [Pion issue #1297](https://github.com/pion/dtls/issues/1297)
+
+The isolated fixture processes exited. Cleanup removed `/tmp/jj169b-dtls-early-records.UvRK983h` and verified it was absent. This step ran only the focused fixture.
+
+Next: Review the pinned comparison and decide whether to evaluate v3.1.16 in an isolated dependency-only experiment. DR-rubaj stays open.
+
+## Pion v3.1.15 / v3.1.16 comparison stopped during setup
+
+`mktemp -d /tmp/jj169b-dtls-version-compare.XXXXXXXX` exited 0 and created `/tmp/jj169b-dtls-version-compare.wqnV5eEh`. The setup command created its private subdirectories, then attempted `git archive 8dc24c9b ex3.5-grid-editor-dtls | tar -x -C /tmp/jj169b-dtls-version-compare.wqnV5eEh/baseline --strip-components=1` from the Ex3.5 working directory. Git reported `fatal: pathspec 'ex3.5-grid-editor-dtls' did not match any files`. Tar reported `This does not look like a tar archive` and the setup exited 2. The candidate copy and subsequent setup commands did not run.
+
+The user stopped the experiment at this point. Zero fixture attempts ran on either version. No fixture was written, no dependency was downloaded or changed, and no production file changed. The existing v3.1.15 evidence above remains the latest completed fixture run. Cleanup removed the private directory and verified its absence (exit 0).
+
+Next: Leave the version comparison stopped and DR-rubaj open.
+
+## DR-rubaj handoff while platform access review is pending
+
+DR-rubaj records historical passing evidence for both local editor pairings, restart/loss recovery, and the real two-host SSH/Tailscale proof. The later failing full-suite run leaves current-revision direct-DTLS qualification open. The working tree preserves commits `6342197` (DI-mafan), `c43574f` (DI-bulur), and `8dc24c9b` (DI-dirav).
+
+| Checkpoint | Verified evidence | Still open |
+| --- | --- | --- |
+| DI-mafan local relay | Both browser texts matched independent accepted-feed replay, including after reopening from an older snapshot cursor. Receipt deduplication passed. | The direct-DTLS failures are outside this checkpoint. |
+| DI-bulur direct exchange and UDP shutdown | Focused checks passed for bounded exchange, cancellation, preservation of the exact queued envelope, later eligible sends, and confirmed same-port rebinding. | The later full-suite run still had sync, shutdown-entry, and queue failures and a service-package timeout. |
+| DI-dirav receiver-close mitigation | 62 complete receipts and zero immediate EOFs in 64 candidate attempts. Focused close-wait and restart checks passed. | Immediate EOF resolution remains unverified. Two attempts reached the receipt deadline. The captured request-body stall and the full-suite failures remain separate findings. |
+| Pion dependency comparison | The earlier standalone v3.1.15 fixture reproduced early body loss in 5/5 attempts and passed all 5 after-handshake controls. Corrected archive setup succeeded on resume. | Zero attempts of the paired comparison ran. v3.1.16 is untested, and no dependency decision has been made. |
+
+### Reproduction handoff for an authorized run
+
+- Start from commit `8dc24c9b`. The verified archive source, from the Ex3.5 directory, is `git -C .. archive 8dc24c9b -- ex3.5-grid-editor-dtls`. Extract with `--strip-components=1` into each isolated copy. Use v3.1.15 in the baseline and v3.1.16 in the candidate, with dependency changes confined to the candidate copy and both resolved module graphs recorded.
+- Reconstruct the removed fixture from the deterministic-fixture section above. Use one shared fixture, the same DTLS 1.2 settings, ordinary sender frame writes, the fictional 15-byte `signed-envelope` body, and isolated loopback ports. Hold receiver completion at the same point in both versions. Observe both records reaching the receiver socket before release in the early case. Send both records only after receiver handshake return in the control. Use the same arrival observer in both versions so the fixture does not depend on a Pion-specific queuing decision.
+- Run five fresh processes per version per case. Require both handshakes to complete, then require the application to read the exact four-byte header and exact body in order, once each. Check for an unexpected third delivery with the same 100 ms read bound. Record every attempt with handshake and arrival markers, application read counts and errors, and exit status. Expected baseline behavior is the earlier early-case body loss with a successful handshake and passing after-handshake controls. Candidate acceptance requires all ten attempts to pass. A passing candidate supports proposing the dependency update with focused DTLS, DI-mafan, and full-suite regression checks for approval.
+
+The user reported a platform restriction and requested the official access-review route. The notice and link are unavailable in the session, so no review was filed. The comparison is paused pending that route. On resume only the archive and copy commands ran. Both archives still exist under `/tmp/jj169b-dtls-version-compare.wqnV5eEh/{baseline,candidate}` with identical production manifests. The fixture, module, build, binary, and log directories are empty. The repository manifests match HEAD. No tests or downloads ran during the resumed attempt.
+
+Next: Obtain the notice's “Learn more” or access-review URL and follow the official review process before resuming the comparison. DR-rubaj remains open.
+
+### Notice links supplied
+
+The notice’s [Learn more page](https://help.openai.com/en/articles/20001326) was accessible. The [access-review page](https://chatgpt.com/admin/status-and-access) redirected to sign-in. No review was submitted. The paired comparison remains **not run**, and DR-rubaj remains open. Both temporary archives may remain pending the user's decision.
+
+Next: Leave the comparison paused pending the user's decision on access review.
+
+## Isolated browser-to-browser persistence failure under DR-rubaj
+
+Ran the existing fixture once from a clean archive of `8dc24c9b8693987d8d16a0e4da94af6f7085789c` (DI-dirav). The archive used its pinned dependency manifests, Go 1.24.13, installed Chrome, fictional fixture edits, and loopback. `TMPDIR`, `GOCACHE`, `GOMODCACHE`, and Chrome/XDG writable state were scoped to `/tmp/jj169b-browser-persistence.cegv4Dai`. The Go proxy read the installed local module cache. No fixture or product code was modified.
+
+```sh
+go test -mod=readonly ./service -run '^TestHeadlessBrowserEditorsConvergeThroughDirectDTLS$' -count=1 -v -timeout=90s
+```
+
+The fixture exited 1 in 25.10s (package 25.109s). Browser B's local persistence check passed. Node A reached the required two accepted document records (`service/browser_startup_test.go:559`). Reopened Browser A passed the exact Browser B text assertion (`:564`). At `:568`, node A's persisted snapshot still contained `"# Browser A\n\nThis edit crossed direct DTLS."` after the snapshot wait, with `"# Browser B\n\nThis edit returned through direct DTLS."` expected. The last presence assertion was not reached. The logs also contained Chrome DevTools event-decoding warnings and direct-peer receipt deadlines. Neither prevented the accepted-feed and display assertions in this run.
+
+The failing boundary is node A's durable snapshot refresh. The likely path from source inspection is that WebRTC sends the startup feed before `sync-ready`. Applying the feed can update the editor through its `document` listener while `initialSyncReady` is still false. The DI-mafan guard correctly defers publication then, but the end-of-startup call skips backfill because a snapshot already exists. The run did not instrument the individual browser guard or POST timing.
+
+Smallest proposed correction for review under DR-rubaj: retain the deferred snapshot-refresh request for that document and recheck it after startup catch-up completes, keeping the existing guards for pending edits and recovery. The saved replica and its cursor must represent the same accepted prefix, including when a newer record arrives during publication. Verify the unchanged browser fixture and a fresh reopen from the snapshot plus its accepted suffix before accepting the change. Preserve DI-mafan, DI-bulur, and DI-dirav; the Pion comparison remains not run.
+
+The test process exited and no Chrome process for this root remained. Initial cleanup hit Go's read-only module directories. Making only the private module cache writable allowed removal of the root, which was verified absent (exit 0).
+
+Next: Review the deferred snapshot-refresh proposal before changing product code. DR-rubaj stays open.
+
+### Publication-guard diagnostic stopped before setup
+
+Read-only inspection located `maybeBackfillSnapshot` and `publishSnapshot` in the tracked browser bundle and the existing Chrome snapshot harness in `service/browser_startup_test.go`. The work stopped before creating an archive or temporary directory. No logging or other instrumentation was added, the fixture did not start, and no guard trace or diagnostic result exists. A search of `/tmp` found no `jj169b-browser-snapshot-trace.*` directory, so no cleanup was needed. The browser sources, bundle, fixture, and dependency manifests still match HEAD.
+
+The earlier isolated fixture confirmed a stale durable snapshot after accepted-feed and display checks passed. The publication-guard explanation remains an unverified hypothesis under DR-rubaj.
+
+Next: Leave the guard diagnostic stopped and keep the earlier stale-snapshot evidence separate from its proposed explanation.
+
+## Isolated Neovim sidecar and browser acceptance under DR-rubaj
+
+Ran the existing fixture once, unchanged, from an archive of `8dc24c9b8693987d8d16a0e4da94af6f7085789c` with its pinned dependencies. The archived checkout, Chrome profile, node data, Go caches, and logs were confined to `/tmp/jj169b-nvim-browser-acceptance.U1rR4TEr`. The fixture uses headless Chrome and the bundled Neovim sidecar process, two independent node roots, fictional text, and loopback DTLS/UDP between the nodes.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS$' -count=1 -v -timeout=90s
+```
+
+- **Convergence passed.** Exit 0, fixture 5.91s, package 5.922s. The browser edit reached node B's accepted feed and appeared in the sidecar. The return edit was acknowledged by the sidecar, both nodes reached the required two accepted document records, and a freshly opened Chrome session on node A rendered the Neovim text. The fixture logged one receiver `receive frame: EOF` and passed.
+- **Durable snapshot observations.** A read-only external observer sampled `document-lifecycle.json` on each node every 20 ms until test cleanup, and logged only changed values for the fictional document. Both nodes initially saved `browser to neovim over direct dtls` at cursor 5. Node B later saved `neovim to browser over direct dtls` at cursor 7. Node A's last observed on-disk snapshot still contained the initial browser text at cursor 5, even though the final Chrome display assertion passed. Both last-observed snapshots contained replica bytes. The fixture does not assert snapshot refresh or restart either node, and the observer does not prove an update could never happen after the sampled window.
+
+No browser publication-guard trace ran. The Pion comparison remains not run. The fixture and observer exited, and cleanup verified the private directory was absent. No code, assertion, or dependency manifest changed.
+
+Next: Keep the mixed-editor convergence pass and node A's stale snapshot observation separate when reviewing DR-rubaj. DR-rubaj remains open.
+
+### Proposed cold-restart replay check
+
+Neovim-to-browser convergence is passed for the isolated run above. Node A's stale snapshot is a separate observation. Persistence acceptance remains incomplete because that run did not test recovery from disk. No lost edit was demonstrated.
+
+Propose a companion check under DR-rubaj that preserves the existing convergence fixture and uses the DI-mafan restart proof as a reference:
+
+1. Have the browser make the first fictional edit. Wait for node A to save its Automerge replica and snapshot cursor and for the Neovim sidecar on node B to receive the edit. Close the browser on A. Have the sidecar make its return edit, then require both nodes to accept it. Record the return record's envelope CID, change bytes, and offset on A. Require a nonempty suffix containing that record at or after A's saved cursor, so the test exercises recovery from an older snapshot.
+2. Close the sidecar and stop both nodes. Confirm that their services have stopped. Start a fresh node A process against only A's existing data root. Keep B offline and leave all browsers closed. Before any browser can rewrite the snapshot, read the reloaded replica and cursor and page through A's durable accepted feed from that cursor, inclusive. Verify the returned suffix matches the recorded envelope and change bytes in feed order, with the return edit present exactly once.
+3. Independently load the saved Automerge replica and apply the suffix. Require the reconstructed text to equal the expected final fixture text and require its Automerge heads to match a separate replay from the beginning of the durable accepted feed. Then open Chrome using a fresh profile against the restarted A instance and require the same final text with B still offline.
+
+Report **snapshot freshness** from the reloaded snapshot text and cursor before replay or browser startup. Report **recoverability** from the independent reconstruction and fresh-browser render. An older snapshot with a complete suffix can pass recovery while remaining stale. A missing or skipped accepted edit fails recovery. If a run starts with an already-current snapshot, it has not exercised the required older-snapshot case. This check is proposed and has not run. Preserve the DI-mafan snapshot and accepted-feed invariants and the DI-bulur and DI-dirav transport behavior.
+
+Next: Review the proposed companion check before adding or running it. DR-rubaj remains open.
+
+### DI-pataz cold-restart regression result
+
+**Status:** Recovery from a stale snapshot verified. Snapshot freshness and broader direct-DTLS acceptance remain open under DR-rubaj.
+
+Ran the new [test](../../service/browser_startup_test.go) once in a clean archive of `8dc24c9b8693987d8d16a0e4da94af6f7085789c` with only the test file added. Tested file SHA-256 was `5a6e1285d17cb3087ffc782943fe9906cde9b1ffb9979efe7352dac27748d1c7`. Pinned dependencies and production code were unchanged. The old browser closed before the return edit. Both original nodes stopped and confirmed shutdown before node A reopened in a fresh Go test subprocess with no live peer connections.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart$' -count=1 -v -timeout=90s
+GOFLAGS=-modcacherw errcheck ./...
+```
+
+- **Snapshot freshness — stale.** Before browser startup, restarted A retained the original replica and text `browser to neovim before restart` at saved cursor 5. The older-snapshot precondition passed.
+- **Durable replay — passed.** Replay began at cursor 5 inclusive and applied one record. The Neovim record `bafkreiavcm2aezm2lbahi3jc7twno7dcep3amk2deddcskb4ekx2oesaya` retained its exact accepted bytes and node A offset 6, with one occurrence in both the full feed and suffix. Independent suffix and full-feed replay matched on text and Automerge heads. The recovered text was `neovim to browser after restart`.
+- **Fresh-browser rendering — passed.** A fresh Chrome profile displayed `neovim to browser after restart` with B offline and the original browser closed.
+
+The fixture exited 0 in 10.20s (package 10.209s), and `errcheck ./...` exited 0. The fixture also logged a receiver frame EOF, a peer receipt deadline, and Chrome DevTools event-decoding warnings without failing the three checks. These logs do not establish a snapshot-refresh cause or broader DTLS qualification. The full suite and browser guard diagnostic did not run. The Pion comparison remains not run.
+
+The run used the approved `/tmp/jj169b-nvim-browser-recovery.SILF4axD` root for its archive, node state, browser profiles, caches, and logs. After the processes exited, removal was verified (exit 0). Existing acceptance assertions and DI-mafan, DI-bulur, and DI-dirav were preserved.
+
+Next: Review the scoped DI-pataz regression for commit. Snapshot freshness and remaining direct-DTLS acceptance stay open under DR-rubaj.
