@@ -895,3 +895,113 @@ GOFLAGS=-modcacherw errcheck ./...
 `errcheck ./...` and `git diff --check` exited 0. The tested source matched the working diff. The approved `/tmp/jj169b-chrome-close-correction.uTzc10Cl` directory was removed and verified absent after the owned processes exited. No product code or dependencies changed. The full Go suite and Pion comparison did not run. DR-rubaj remains open pending broader qualification.
 
 Next: Review the combined uncommitted DI-zogub and DI-fozut harness diff before committing.
+
+## Full `make check` at `15e3b8b`
+
+Ran `make check` once from the root of a clean archive of the pushed revision `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce`. The private runtime used Go 1.24.13, Node 22.22.1, Chrome 158.0.8127.36, and Neovim 0.9.5. Installed dependency copies matched 27 browser and four sidecar package-lock entries. The local awareness package was copied inside the archive. Go modules were read from the installed offline proxy cache with `GOFLAGS="-mod=readonly -modcacherw"`. Writable runtime state, profiles, caches, and logs were kept inside the private root. `GRID_EDITOR_RECONNECT_PROOF` was unset, so the recipe retained its default opt-in behavior. The recipe, assertions, and timeouts were unchanged.
+
+```sh
+make check
+```
+
+Started `2026-12-27 02:44:17 UTC` and exited at `02:47:26 UTC` with status **2**. `go vet ./...` passed. `go test ./...` exited **1**, so Make stopped at `Makefile:73`. `errcheck`, browser tests and build, and the sidecar build were not reached by this invocation. No package-wide timeout was reported. The `service` package failed in 158.468s and `transport` failed in 11.038s.
+
+| Failing test | Observed boundary |
+| --- | --- |
+| `TestHeadlessBrowserAndNeovimConvergeThroughDirectDTLS` (14.34s) | The sidecar accepted and posted its return edit and B reached two records. A reached only one of two expected records (`browser_startup_test.go:653`). Final Chrome rendering was not reached. |
+| `TestHeadlessBrowserRecoversNeovimEditAfterDirectDTLSRestart` (10.43s) | A's initial browser snapshot assertion passed, but the sidecar did not emit the expected change (`browser_startup_test.go:711`). No restart/replay result was obtained. |
+| `TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart` (34.91s) | Node A's second Chrome action hit its context deadline. Graceful close returned `context canceled`, with the owned allocator joined (`browser_startup_test.go:1032`). The second snapshot and post-restart B assertions were not reached. |
+| `TestDTLSSendTimesOutWaitingForReceipt` (5.00s) | `peer did not receive the change` (`transport/dtls_test.go:354`). Receiver frame EOF was logged. The receipt-timeout assertion was not reached. |
+| `TestDTLSSendCancelsWaitingForReceipt` (5.01s) | `peer did not receive the change` (`transport/dtls_test.go:502`). Receiver frame EOF was logged. The receipt-cancellation assertion was not reached. |
+
+The full run lacks passing current-revision evidence for mixed-editor return convergence, cold-restart replay in the mixed-editor fixture, and browser loss/restart within the suite. The separate browser-restart candidate pass is preserved above. No browser-to-browser, direct loss/restart, or UDP shutdown failure was reported, but the default test output did not print individual passes for those fixtures in the failing service package. The current-revision two-host aggregate was not run. The older Tailscale proof remains historical evidence. The Pion comparison remains not run and is separate from the acceptance checklist. DR-rubaj stays open.
+
+After recording the results, verified the isolated processes had exited and removed `/tmp/jj169b-make-check-15e3b8b.1QMKq6eZ`. The path was verified absent (exit 0). Only this coordination report changed in the working checkout.
+
+### Unreached check stages, run individually
+
+Used a second clean archive of `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce` with the same pinned local dependencies and isolated environment. The browser and sidecar lock checks matched 27 and four installed package versions respectively. Each command ran from the same directory as in `Makefile`, independently of the other outcomes. The two browser commands were recorded separately. The original `make check` remains failed (exit 2). It was not rerun.
+
+| Working directory and exact command | Result |
+| --- | --- |
+| Module root, `go vet ./...` | Passed in the original `make check`. |
+| Module root, `go test ./...` | Failed (exit 1) in the original run with the five failures above. |
+| Module root, `errcheck ./...` | Passed individually (exit 0). |
+| `web/`, `npm test` | Passed individually (exit 0). 102 passed, zero failures or skips. |
+| `web/`, `npm run build` | Passed individually (exit 0). Built `app.js` inside the archive. |
+| `cmd/grid-nvim-sidecar/`, `npm run build` | Passed individually (exit 0). Rebuilt the sidecar assets inside the archive. |
+
+The saved output shows both receipt fixtures waited for the receiver's `received` signal and failed before the handler received a complete frame. They share `testDTLSSendWithoutReceipt` and emitted receiver frame EOF. Consequently, those attempts did not test a withheld receipt or explicit caller cancellation. The logs do not say whether either receiver read the length header, received a partial body, or only saw EOF when the fixture shut down.
+
+The browser/Neovim return edit was accepted at B but did not appear as a second accepted record on A. The mixed-editor restart fixture reached A's initial snapshot but not the sidecar change event. These can be compared with the recorded pre-handler failures, but neither localizes the stop to a DTLS frame read. The browser loss/restart run stopped at the second Chrome action before receiver rebind. The earlier traced application body stall suggests a testable hypothesis for the receipt fixtures; the saved full-run evidence does not establish a common transport cause.
+
+The approved `/tmp/jj169b-check-tail-15e3b8b.LMCf6jfE` directory was removed and verified absent (exit 0). No dependency, assertion, timeout, or product code changed. The two-host aggregate and Pion comparison did not run. DR-rubaj stays open.
+
+Next: Run one approved archive-only diagnostic of `TestDTLSSendTimesOutWaitingForReceipt` before another full-suite run. Record sender handshake and header/body write results, receiver header/body read counts, handler entry, and cancellation or close timestamps. Preserve the existing fixture behavior and deadlines so a receipt failure remains distinguishable from incomplete request delivery.
+
+### Single receipt-timeout trace at `15e3b8b`
+
+Ran the existing fixture once in a clean archive of `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce` with Pion DTLS v3.1.15 unchanged. The archived transport recorded application frame, handler, and close events in memory and printed them after the test. The fixture's assertions and all deadlines were unchanged. No socket-arrival or Pion queue instrumentation was added.
+
+```sh
+go test -mod=readonly -modcacherw ./transport -run '^TestDTLSSendTimesOutWaitingForReceipt$' -count=1 -v
+```
+
+The fixture passed in 15.01s (package 15.032s, exit 0). Times below are from the diagnostic's process start. The table covers the parent withheld-receipt exchange, separate from its subtests.
+
+| Time | Observed event |
+| --- | --- |
+| 3.003 ms | Sender handshake returned successfully. |
+| 3.047 ms and 3.097 ms | Sender wrote all 4 request-header bytes and all 16 body bytes. |
+| 3.124 ms and 3.131 ms | Receiver read all 4 header bytes and all 16 body bytes. |
+| 3.131 ms | Receiver handler entered and withheld the receipt as intended. |
+| 5.007704 s | Sender receipt-header read returned 0 bytes with the exchange deadline. |
+| 5.007737–5.007841 s | Sender closed the connection. |
+| 15.013809 s | Test cleanup released the handler. The subsequent receipt write saw a closed connection, after the intended timeout had already passed its assertion. |
+
+The stalled-write subtests passed for both exchange deadline and caller cancellation. The partial-receipt subtest also passed. Its sender read the four-byte receipt header and four of eight receipt body bytes before the intended deadline.
+
+This attempt reached the intended receipt boundary. It did not reproduce the full-run failure `peer did not receive the change`, or the earlier confirmed pre-completion request-body loss where the sender wrote the body, the receiver delivered only the header, and the handler never ran. This single passing application trace does not establish where the full-run failure stopped or whether it shares the earlier mechanism. No Pion comparison or full-suite rerun was performed. DR-rubaj remains open.
+
+After recording the sanitized trace, verified the isolated process had exited and removed `/tmp/jj169b-receipt-trace-15e3b8b.seHJoQXU` (exit 0). Only the coordination report changed in the working checkout.
+
+Next: If another targeted trace is approved, seek a failing pre-handler sample with the same frame observations and preserved deadlines. Do not change receipt handling based on this passing run.
+
+### Bounded receipt-timeout trace follow-up
+
+Ran three fresh test processes from a clean `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce` archive. The temporary in-memory frame observations, assertions, deadlines, and Pion DTLS v3.1.15 pin matched the single trace above. The command for each process was `go test -mod=readonly -modcacherw ./transport -run '^TestDTLSSendTimesOutWaitingForReceipt$' -count=1 -v`. The run was capped at three processes, with a stop on `peer did not receive the change` or `exchange ended before peer received the change`.
+
+| Attempt | Outcome | Sender handshake returned | Receiver received 4-byte header and 16-byte body and entered handler | Sender receipt-header read ended with deadline and 0 bytes |
+| --- | --- | --- | --- | --- |
+| 1 | Passed, exit 0 (package 15.027s) | 5.578 ms | 5.679 ms | 5.008415 s |
+| 2 | Passed, exit 0 (package 15.018s) | 2.655 ms | 2.728 ms | 5.006808 s |
+| 3 | Passed, exit 0 (package 15.016s) | 2.597 ms | 2.656 ms | 5.005981 s |
+
+Times are relative to each process start. All stalled-write and partial-receipt subtests passed on each attempt. The pre-handler failure was not reproduced. Each receiver entered the handler after a complete request, so none showed the earlier header-only request-body loss. The original full-check failure remains unexplained by these runs. The bounded run stopped after attempt three. No receipt handling change, Pion comparison, or full-suite rerun was made. DR-rubaj remains open.
+
+The private `/tmp/jj169b-receipt-trace-bounded.c4bvffc8` directory was removed after recording the outcomes. Its absence was verified (exit 0). Only the coordination report changed.
+
+### Browser-restart Chrome action trace at `15e3b8b`
+
+Ran one isolated instance from a clean archive of `15e3b8b0412bcfdc9edbcc05cf21e56d1f7d1bce` using Go 1.24.13, the pinned chromedp v0.13.0 and Pion DTLS v3.1.15, and fictional fixture edits. The archive-only observer logged the start and result of each existing Chrome action, changed values seen by the readiness poll, and the teardown result. It also read A's accepted count, snapshot cursor, and delivery ledger before A's second Chrome session and at fixture return. The actions, readiness predicate, assertions, 20-second browser action deadline, and 90-second package timeout were preserved.
+
+```sh
+go test -mod=readonly -modcacherw ./service -run '^TestHeadlessBrowserDirectDTLSRetriesAfterReceiverRestart$' -count=1 -v -timeout=90s
+```
+
+The fixture passed in 23.36s (package 23.373s, exit 0). All four Chrome action sequences completed and all four teardown calls returned nil. Times below are relative to the action run for each browser. Each poll sampled `connecting…` / `status-connecting` with both transport labels showing polling, then returned with both showing WebRTC and `ready` / `status-ready`.
+
+| Chrome session | First readiness sample | Ready sample | Action run | Teardown |
+| --- | ---: | ---: | --- | --- |
+| A first, before B starts | 4.333s | 4.534s | Passed | Passed |
+| B first | 2.116s | 2.596s | Passed | Passed |
+| A second, after B's shutdown and before rebind | 1.952s | 2.167s | Passed | Passed |
+| B final, after rebind | 2.569s | 2.808s | Passed | Passed |
+
+For A's second session, navigation and editor visibility completed before the readiness poll began at 1.945s. The last poll sample was `browser sync: webrtc · awareness: webrtc · path: relay`, with status text `ready` and class `status-pill status-ready`. A entered this session with one accepted record, snapshot cursor 4, and zero pending or failed deliveries. The fixture verified A's second saved edit, B's recovery to two accepted records, and B's rendering of the second edit after rebind. A ended with two accepted records, snapshot cursor 10, and zero pending or failed deliveries. The transport log separately recorded two DTLS handshake deadlines on outbound delivery, one before B's first Chrome session and one after A's second Chrome session ended. Neither was a Chrome action deadline.
+
+B's deliberate unavailability did not block A's local readiness in this run. A's ledger showed zero failed deliveries before A's second session, and the poll never sampled a delivery warning. The run therefore does not establish whether the peer-delivery warning held the readiness predicate false in the earlier full check or whether another action stalled there. The earlier full-check Chrome action deadline and its separate graceful-close cancellation remain recorded, as do the older pre-fix teardown hang and the three passing receipt traces. No readiness, dependency, or product-code change was made. The full check remains failed, the Pion comparison remains not run, and DR-rubaj remains open.
+
+Verified that no diagnostic process referenced `/tmp/jj169b-browser-readiness-15e3b8b.Zb2S0GZ3`, removed it after recording the evidence, and verified its absence (exit 0). Only this coordination report changed in the working checkout.
+
+Next: Keep the full-check action deadline open and leave readiness behavior as-is. This approved diagnostic stopped after one run.
